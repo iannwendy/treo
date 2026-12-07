@@ -1,63 +1,95 @@
 #!/usr/bin/env bash
-# treo - Giữ MacBook thức cho tác vụ dài (AI agent, build, download) mà vẫn tắt hoàn toàn màn hình & đèn bàn phím.
-# Compatible with macOS default Bash 3.2+ (no Bash 4+ features, BSD awk safe, locale-independent).
+# treo - Giữ MacBook thức cho tác vụ dài (AI agent, build, download) với Low Power Mode,
+# bảo vệ pin, theo dõi tiến trình/lệnh, nhật ký hao pin và tắt màn hình + đèn bàn phím.
+# Compatible with macOS default Bash 3.2+ (no Bash 4+ features, BSD awk/date safe, locale-independent).
 
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="2.0.0"
 DEFAULT_DELAY="1.5"
 MAX_SECONDS=2592000 # 720 hours (30 days)
+HISTORY_MAX_LINES=200
 
 STATE_DIR="${TREO_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/treo}"
 STATE_FILE="${STATE_DIR}/state"
+HISTORY_FILE="${STATE_DIR}/history.tsv"
 LOCK_DIR="${STATE_DIR}/lock.d"
 
 CAFFEINATE_BIN="${TREO_CAFFEINATE_BIN:-/usr/bin/caffeinate}"
 PMSET_BIN="${TREO_PMSET_BIN:-/usr/bin/pmset}"
 SUDO_BIN="${TREO_SUDO_BIN:-/usr/bin/sudo}"
+OSASCRIPT_BIN="${TREO_OSASCRIPT_BIN:-/usr/bin/osascript}"
 SUDOERS_FILE="${TREO_SUDOERS_FILE:-/etc/sudoers.d/treo-lowpower}"
+
 SKIP_OS_CHECK="${TREO_SKIP_OS_CHECK:-0}"
+NO_NOTIFY_ENV="${TREO_NO_NOTIFY:-0}"
+BATT_POLL_INTERVAL="${TREO_BATT_POLL_INTERVAL:-60}"
+PID_POLL_INTERVAL="${TREO_PID_POLL_INTERVAL:-5}"
+
+# Resolve invoking binary path so detached watchdog can re-invoke `treo __watch`
+resolve_self_bin() {
+  local src="${BASH_SOURCE[0]}"
+  local dir
+  dir="$(cd "$(dirname "$src")" && pwd)"
+  printf '%s/%s\n' "$dir" "$(basename "$src")"
+}
+SELF_BIN="$(resolve_self_bin)"
 
 LOCK_HELD=0
 CURRENT_UID="$(id -u)"
-COUNTDOWN_PID=""
+COUNTDOWN_SESSION_ID=""
 COUNTDOWN_SLEEP_PID=""
+WATCH_SLEEP_PID=""
+WRAPPED_SESSION_ID=""
+WRAPPED_CMD_NAME=""
+WRAPPED_NOTIFY_FLAG="1"
 
 usage() {
   cat <<EOF
-treo v${VERSION} — Giữ macOS thức (CPU + mạng), tự bật Low Power Mode & tắt màn hình
+treo v${VERSION} — Giữ macOS thức thông minh (Low Power Mode, tắt màn hình, bảo vệ pin & theo dõi tác vụ)
 
 Cách dùng:
-  treo <thời_lượng> [tùy_chọn]   Bật Low Power Mode, giữ máy thức rồi tắt màn hình sau ${DEFAULT_DELAY}s
-  treo [status]                  Xem trạng thái phiên treo, pin & chế độ nguồn hiện tại
-  treo stop | off | cancel | 0   Dừng treo sớm (giữ nguyên Low Power Mode hiện tại)
-  treo setup-lowpower            Cài rule /etc/sudoers.d (1 lần) để bật Low Power không cần Touch ID
-  treo remove-lowpower           Gỡ rule /etc/sudoers.d/treo-lowpower
-  treo -v | --version            Xem phiên bản
-  treo -h | --help               Hiển thị hướng dẫn này
+  treo <thời_lượng> [tùy_chọn]       Bật Low Power, giữ máy thức rồi tắt màn hình sau ${DEFAULT_DELAY}s
+  treo +<thời_lượng> [tùy_chọn]      Gia hạn thêm thời gian cho phiên treo đang chạy (vd: treo +1, treo +30m)
+  treo <HH:MM> | --until <HH:MM>     Treo tới mốc giờ cụ thể (vd: treo 23:30, treo --until 07:00)
+  treo --pid <PID> [tùy_chọn]        Treo bám theo 1 tiến trình; PID kết thúc thì tự thả máy ngủ
+  treo [tùy_chọn] -- <lệnh...>       Chạy lệnh và giữ thức đến khi lệnh xong (giữ nguyên exit code)
+  treo [status]                      Xem trạng thái phiên treo, pin & chế độ nguồn hiện tại
+  treo stop | off | cancel | 0       Dừng treo sớm
+  treo lowpower [on|off|status] [-b|-c|-a]
+                                     Bật/tắt/xem nhanh Low Power Mode
+  treo log [số_dòng | clear]         Xem lịch sử các phiên treo & thống kê hao pin (%/giờ)
+  treo setup-lowpower                Cài rule /etc/sudoers.d (1 lần) để đổi Low Power không cần Touch ID
+  treo remove-lowpower               Gỡ rule /etc/sudoers.d/treo-lowpower
+  treo -v | --version                Xem phiên bản
+  treo -h | --help                   Hiển thị hướng dẫn này
 
 Định dạng <thời_lượng>:
-  3 | 6 | 0.5 | 1.5 | 1,5        Số giờ (mặc định nếu không ghi đơn vị)
-  3h | 45m | 90s | 1h30m         Hỗ trợ đơn vị h / m / s và dạng ghép (tối đa 720 giờ)
+  3 | 6 | 0.5 | 1.5 | 1,5            Số giờ (mặc định nếu không ghi đơn vị)
+  3h | 45m | 90s | 1h30m             Hỗ trợ đơn vị h / m / s và dạng ghép (tối đa 720 giờ)
+  23:30 | 07:00                      Mốc giờ trong ngày (nếu đã qua thì tự tính sang ngày mai)
 
 Tùy chọn:
-  -n, --no-off                   Giữ máy thức nhưng KHÔNG tự tắt màn hình ngay
-  -L, --no-low-power             KHÔNG tự chuyển sang Low Power Mode cho phiên này
-  -d, --delay <giây>             Độ trễ trước khi tắt màn hình (mặc định: ${DEFAULT_DELAY}s)
+  -n, --no-off                       Giữ máy thức nhưng KHÔNG tự tắt màn hình ngay
+      --off                          Tắt màn hình sau độ trễ (dùng khi chạy 'treo --off -- <lệnh>')
+  -L, --no-low-power                 KHÔNG tự chuyển sang Low Power Mode cho phiên này
+  -r, --restore-power                Tự khôi phục chế độ nguồn trước đó khi phiên treo kết thúc
+  -b, --min-battery <%>              Tự dừng treo & cho máy ngủ êm nếu pin tụt xuống <= <%> (1-95)
+  -m, --mute                         Tắt tiếng loa khi treo và tự khôi phục trạng thái cũ khi xong
+  -u, --until <HH:MM>                Hẹn dừng tại mốc giờ cụ thể
+  -p, --pid <PID>                    Treo bám theo tiến trình có sẵn
+  -d, --delay <giây>                 Độ trễ trước khi tắt màn hình (mặc định: ${DEFAULT_DELAY}s)
+      --no-notify                    Không hiện macOS Notification khi kết thúc phiên
 
 Ví dụ:
-  treo 3                         Bật Low Power + treo 3 tiếng rồi tắt màn hình
-  treo 6 -n                      Bật Low Power + treo 6 tiếng, giữ màn hình sáng
-  treo 2 --no-low-power          Treo 2 tiếng ở chế độ hiệu năng hiện tại (không bật Low Power)
-  treo 1h30m                     Treo 1 tiếng 30 phút rồi tắt màn hình
-  treo status                    Kiểm tra thời gian còn lại, pin & chế độ nguồn
-  treo stop                      Hủy treo sớm
-
-Lưu ý:
-  • Dùng 'caffeinate -i' (chỉ chặn Idle Sleep), cho phép tắt hoàn toàn màn hình & đèn bàn phím.
-  • Mặc định tự bật Low Power Mode (pmset -a lowpowermode 1) và giữ nguyên sau khi kết thúc.
-  • Giữ nắp máy mở (gập nắp khi dùng pin vẫn ép Clamshell Sleep).
-  • Nhấn Ctrl+C trong lúc đếm ngược tắt màn hình sẽ hủy sạch phiên vừa tạo.
+  treo 3                             Bật Low Power + treo 3 tiếng rồi tắt màn hình
+  treo 6 -b 15 -m                    Treo 6 tiếng, bảo vệ pin >=15%, tắt tiếng loa
+  treo --until 07:00 -b 20           Treo tới 07:00 sáng, tự dừng nếu pin <= 20%
+  treo +1                            Cộng thêm 1 tiếng vào phiên đang chạy
+  treo --pid 12345 -r                Treo tới khi PID 12345 xong rồi trả lại chế độ nguồn cũ
+  treo -- npm run build              Chạy build, giữ thức tới khi xong
+  treo lowpower off                  Tắt nhanh Low Power Mode khi quay lại làm việc nặng
+  treo log                           Xem lịch sử treo và tốc độ hao pin thực tế
 EOF
 }
 
@@ -80,6 +112,10 @@ check_platform() {
   fi
 }
 
+# ==============================================================================
+# Locking & Atomic State Storage
+# ==============================================================================
+
 release_lock() {
   if [[ "$LOCK_HELD" == "1" ]]; then
     rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
@@ -89,7 +125,16 @@ release_lock() {
 }
 
 cleanup_on_exit() {
+  local exit_code=$?
+  if [[ -n "$WRAPPED_SESSION_ID" ]]; then
+    local sid="$WRAPPED_SESSION_ID"
+    WRAPPED_SESSION_ID=""
+    acquire_lock
+    stop_active_locked 1 "$sid" "stopped" "1" "1"
+    release_lock
+  fi
   release_lock
+  return "$exit_code"
 }
 
 trap cleanup_on_exit EXIT
@@ -99,15 +144,15 @@ acquire_lock() {
   chmod 700 "$STATE_DIR"
 
   local attempt=0
-  while (( attempt < 25 )); do
+  local owner_pid
+  while (( attempt < 30 )); do
     if mkdir "$LOCK_DIR" 2>/dev/null; then
       printf '%s\n' "$$" > "${LOCK_DIR}/pid"
       LOCK_HELD=1
       return 0
     fi
 
-    # Check if existing lock belongs to a dead process (stale lock recovery)
-    local owner_pid=""
+    owner_pid=""
     if [[ -f "${LOCK_DIR}/pid" ]]; then
       owner_pid="$(tr -cd '0-9' < "${LOCK_DIR}/pid" 2>/dev/null || true)"
     fi
@@ -118,13 +163,10 @@ acquire_lock() {
         rmdir "${LOCK_DIR}" 2>/dev/null || true
         continue
       fi
-    else
-      # Give the lock creator a brief window to write its PID file
-      if (( attempt >= 5 )); then
-        rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
-        rmdir "${LOCK_DIR}" 2>/dev/null || true
-        continue
-      fi
+    elif (( attempt >= 5 )); then
+      rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${LOCK_DIR}" 2>/dev/null || true
+      continue
     fi
 
     attempt=$(( attempt + 1 ))
@@ -134,10 +176,12 @@ acquire_lock() {
   die "❌ Không thể khóa trạng thái '${LOCK_DIR}' (có một tiến trình treo khác đang chạy)."
 }
 
-# Verify that PID is alive, owned by current user, is caffeinate, and matches recorded duration.
+# Verify that PID is alive, owned by current user, is caffeinate, and matches expected mode/duration.
 is_treo_pid_alive() {
   local pid="${1:-}"
   local expected_secs="${2:-}"
+  local mode="${3:-timer}"
+  local target_pid="${4:-}"
 
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -154,7 +198,15 @@ is_treo_pid_alive() {
     *" -i "*) ;;
     *) return 1 ;;
   esac
-  if [[ -n "$expected_secs" && "$expected_secs" =~ ^[0-9]+$ ]]; then
+
+  if [[ "$mode" == "pid" || "$mode" == "cmd" ]]; then
+    if [[ -n "$target_pid" && "$target_pid" =~ ^[0-9]+$ ]]; then
+      case " ${proc_args} " in
+        *" -w ${target_pid} "*) ;;
+        *) return 1 ;;
+      esac
+    fi
+  elif [[ -n "$expected_secs" && "$expected_secs" =~ ^[0-9]+$ && "$expected_secs" != "0" ]]; then
     case " ${proc_args} " in
       *" -t ${expected_secs} "*) ;;
       *) return 1 ;;
@@ -164,24 +216,68 @@ is_treo_pid_alive() {
   return 0
 }
 
+is_watchdog_pid_alive() {
+  local wpid="${1:-}"
+  local session_id="${2:-}"
+  [[ "$wpid" =~ ^[0-9]+$ ]] || return 1
+  [[ -n "$session_id" ]] || return 1
+  kill -0 "$wpid" 2>/dev/null || return 1
+
+  local proc_uid proc_args
+  proc_uid="$(ps -p "$wpid" -o uid= 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "$proc_uid" == "$CURRENT_UID" ]] || return 1
+
+  proc_args="$(ps -p "$wpid" -o args= 2>/dev/null || true)"
+  case " ${proc_args} " in
+    *" __watch ${session_id} "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 load_state() {
+  STATE_SESSION_ID=""
   STATE_PID=""
+  STATE_WATCH_PID=""
+  STATE_MODE="timer"
+  STATE_TARGET_PID=""
   STATE_START_EPOCH=""
-  STATE_END_EPOCH=""
-  STATE_SECONDS=""
+  STATE_END_EPOCH="0"
+  STATE_SECONDS="0"
   STATE_LABEL=""
+  STATE_START_BATT=""
+  STATE_START_POWER_SRC=""
+  STATE_MIN_BATTERY="0"
+  STATE_RESTORE_POWER="0"
+  STATE_PREV_BATT_LPM=""
+  STATE_PREV_AC_LPM=""
+  STATE_MUTED="0"
+  STATE_PREV_MUTED=""
+  STATE_NOTIFY="1"
 
   [[ -f "$STATE_FILE" ]] || return 1
 
   local k v
   while IFS='=' read -r k v; do
     case "$k" in
+      SESSION_ID) STATE_SESSION_ID="$v" ;;
       PID) STATE_PID="$v" ;;
+      WATCH_PID) STATE_WATCH_PID="$v" ;;
+      MODE) STATE_MODE="$v" ;;
+      TARGET_PID) STATE_TARGET_PID="$v" ;;
       START_EPOCH) STATE_START_EPOCH="$v" ;;
       END_EPOCH) STATE_END_EPOCH="$v" ;;
       SECONDS) STATE_SECONDS="$v" ;;
       LABEL) STATE_LABEL="$v" ;;
-      HOURS) [[ -z "$STATE_LABEL" ]] && STATE_LABEL="${v} giờ" ;; # Backwards compatibility with v1 state file
+      HOURS) [[ -z "$STATE_LABEL" ]] && STATE_LABEL="${v} giờ" ;; # v1 compatibility
+      START_BATT) STATE_START_BATT="$v" ;;
+      START_POWER_SRC) STATE_START_POWER_SRC="$v" ;;
+      MIN_BATTERY) STATE_MIN_BATTERY="$v" ;;
+      RESTORE_POWER) STATE_RESTORE_POWER="$v" ;;
+      PREV_BATT_LPM) STATE_PREV_BATT_LPM="$v" ;;
+      PREV_AC_LPM) STATE_PREV_AC_LPM="$v" ;;
+      MUTED) STATE_MUTED="$v" ;;
+      PREV_MUTED) STATE_PREV_MUTED="$v" ;;
+      NOTIFY) STATE_NOTIFY="$v" ;;
     esac
   done < "$STATE_FILE"
 
@@ -189,19 +285,15 @@ load_state() {
   [[ "$STATE_PID" =~ ^[0-9]+$ ]] || return 1
   [[ "$STATE_START_EPOCH" =~ ^[0-9]+$ ]] || return 1
   [[ "$STATE_END_EPOCH" =~ ^[0-9]+$ ]] || return 1
-  if [[ -n "$STATE_SECONDS" && ! "$STATE_SECONDS" =~ ^[0-9]+$ ]]; then
-    return 1
-  fi
+  [[ "$STATE_SECONDS" =~ ^[0-9]+$ ]] || return 1
+  [[ "$STATE_MIN_BATTERY" =~ ^[0-9]+$ ]] || STATE_MIN_BATTERY="0"
+  [[ "$STATE_RESTORE_POWER" == "1" ]] || STATE_RESTORE_POWER="0"
+  [[ "$STATE_MUTED" == "1" ]] || STATE_MUTED="0"
+  [[ "$STATE_NOTIFY" == "0" ]] || STATE_NOTIFY="1"
   return 0
 }
 
 write_state_atomic() {
-  local pid="$1"
-  local start_epoch="$2"
-  local end_epoch="$3"
-  local seconds="$4"
-  local label="$5"
-
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR"
 
@@ -209,11 +301,24 @@ write_state_atomic() {
   tmp_file="$(mktemp "${STATE_DIR}/state.XXXXXX")"
   chmod 600 "$tmp_file"
   cat > "$tmp_file" <<EOF
-PID=${pid}
-START_EPOCH=${start_epoch}
-END_EPOCH=${end_epoch}
-SECONDS=${seconds}
-LABEL=${label}
+SESSION_ID=${W_SESSION_ID}
+PID=${W_PID}
+WATCH_PID=${W_WATCH_PID}
+MODE=${W_MODE}
+TARGET_PID=${W_TARGET_PID}
+START_EPOCH=${W_START_EPOCH}
+END_EPOCH=${W_END_EPOCH}
+SECONDS=${W_SECONDS}
+LABEL=${W_LABEL}
+START_BATT=${W_START_BATT}
+START_POWER_SRC=${W_START_POWER_SRC}
+MIN_BATTERY=${W_MIN_BATTERY}
+RESTORE_POWER=${W_RESTORE_POWER}
+PREV_BATT_LPM=${W_PREV_BATT_LPM}
+PREV_AC_LPM=${W_PREV_AC_LPM}
+MUTED=${W_MUTED}
+PREV_MUTED=${W_PREV_MUTED}
+NOTIFY=${W_NOTIFY}
 EOF
   mv -f "$tmp_file" "$STATE_FILE"
 }
@@ -222,60 +327,10 @@ clear_state() {
   rm -f "$STATE_FILE"
 }
 
-# Stop active caffeinate process cleanly (must be called under lock).
-stop_active_locked() {
-  local quiet="${1:-0}"
-  local only_if_pid="${2:-}"
+# ==============================================================================
+# Parsing & Formatting Helpers
+# ==============================================================================
 
-  if load_state; then
-    if [[ -n "$only_if_pid" && "$STATE_PID" != "$only_if_pid" ]]; then
-      return 0
-    fi
-
-    if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS"; then
-      kill "$STATE_PID" 2>/dev/null || true
-      local i
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" || break
-        LC_ALL=C sleep 0.05
-      done
-
-      if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS"; then
-        kill -9 "$STATE_PID" 2>/dev/null || true
-        LC_ALL=C sleep 0.1
-      fi
-
-      if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS"; then
-        die "❌ Không thể dừng tiến trình caffeinate (PID ${STATE_PID})."
-      fi
-
-      local stopped_pid="$STATE_PID"
-      clear_state
-      if [[ "$quiet" != "1" ]]; then
-        echo "🛑 Đã dừng chế độ treo (PID ${stopped_pid}). Máy sẽ tự ngủ bình thường theo cài đặt macOS."
-      fi
-      return 0
-    fi
-  fi
-
-  if [[ -z "$only_if_pid" ]]; then
-    clear_state
-    if [[ "$quiet" != "1" ]]; then
-      echo "ℹ️  Hiện không có phiên treo nào đang chạy."
-    fi
-  fi
-  return 0
-}
-
-stop_active() {
-  local quiet="${1:-0}"
-  acquire_lock
-  stop_active_locked "$quiet"
-  release_lock
-}
-
-# Parse human-friendly duration into integer seconds.
-# Prints integer seconds on stdout, or one of: ERR_ZERO | ERR_TOO_SMALL | ERR_TOO_LARGE | ERR_INVALID
 parse_duration_to_seconds() {
   local raw="$1"
   LC_ALL=C awk -v raw="$raw" -v max_secs="$MAX_SECONDS" 'BEGIN {
@@ -288,7 +343,7 @@ parse_duration_to_seconds() {
       exit;
     }
 
-    # Case 1: Plain number => hours (e.g., 3, 6, 0.5, .5, 1.5, 08)
+    # Plain number => hours (e.g., 3, 6, 0.5, .5, 1.5, 08)
     if (s ~ /^([0-9]+(\.[0-9]*)?|\.[0-9]+)$/) {
       val = s + 0;
       if (val == 0) {
@@ -308,11 +363,11 @@ parse_duration_to_seconds() {
       exit;
     }
 
-    # Case 2: Unit or compound duration (e.g., 3h, 30m, 45s, 1h30m, 1h30m15s)
+    # Unit or compound duration (e.g., 3h, 30m, 45s, 1h30m, 1h30m15s)
     rem = s;
     total = 0;
     had_unit = 0;
-    last_rank = 0; # 1=h, 2=m, 3=s (enforce strictly descending order, no duplicate units)
+    last_rank = 0;
 
     while (length(rem) > 0) {
       if (!match(rem, /^([0-9]+(\.[0-9]*)?|\.[0-9]+)[hms]/)) {
@@ -358,6 +413,51 @@ parse_duration_to_seconds() {
   }'
 }
 
+# Parse HH:MM (24h) into "<seconds_until>|<normalized_HH:MM>" or ERR_INVALID
+parse_until_clock() {
+  local raw="$1"
+  local normalized
+  normalized="$(LC_ALL=C awk -v raw="$raw" 'BEGIN {
+    if (raw ~ /^[0-9]{1,2}:[0-9]{2}$/) {
+      split(raw, a, ":");
+      h = a[1] + 0;
+      m = a[2] + 0;
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        printf "%02d:%02d\n", h, m;
+        exit;
+      }
+    }
+    print "ERR_INVALID";
+  }')"
+
+  if [[ "$normalized" == "ERR_INVALID" ]]; then
+    echo "ERR_INVALID"
+    return 0
+  fi
+
+  local now today tomorrow target_epoch secs
+  now="$(date +%s)"
+  today="$(date "+%Y-%m-%d")"
+  target_epoch="$(date -j -f "%Y-%m-%d %H:%M:%S" "${today} ${normalized}:00" +%s 2>/dev/null || true)"
+  if [[ ! "$target_epoch" =~ ^[0-9]+$ ]]; then
+    echo "ERR_INVALID"
+    return 0
+  fi
+
+  if (( target_epoch <= now )); then
+    tomorrow="$(date -v+1d "+%Y-%m-%d")"
+    target_epoch="$(date -j -f "%Y-%m-%d %H:%M:%S" "${tomorrow} ${normalized}:00" +%s 2>/dev/null || true)"
+    if [[ ! "$target_epoch" =~ ^[0-9]+$ ]]; then
+      echo "ERR_INVALID"
+      return 0
+    fi
+  fi
+
+  secs=$(( target_epoch - now ))
+  (( secs < 1 )) && secs=1
+  printf '%s|%s\n' "$secs" "$normalized"
+}
+
 validate_delay() {
   local raw="$1"
   LC_ALL=C awk -v raw="$raw" 'BEGIN {
@@ -372,6 +472,15 @@ validate_delay() {
     }
     print "ERR_INVALID";
   }'
+}
+
+validate_min_battery() {
+  local raw="${1%%%}" # strip optional trailing %
+  if [[ "$raw" =~ ^[0-9]+$ ]] && (( 10#$raw >= 1 && 10#$raw <= 95 )); then
+    printf '%d\n' "$(( 10#$raw ))"
+  else
+    echo "ERR_INVALID"
+  fi
 }
 
 format_duration() {
@@ -391,14 +500,20 @@ format_duration() {
   fi
 }
 
+# ==============================================================================
+# Battery, Power Mode, Audio Mute & Notifications
+# ==============================================================================
+
 BATT_IS_BATTERY=0
 BATT_PCT=""
 BATT_TEXT=""
+BATT_SRC="unknown"
 
 read_battery_info() {
   BATT_IS_BATTERY=0
   BATT_PCT=""
   BATT_TEXT=""
+  BATT_SRC="unknown"
 
   local batt_info source_line pct
   batt_info="$("$PMSET_BIN" -g batt 2>/dev/null || true)"
@@ -413,6 +528,7 @@ read_battery_info() {
 
   if [[ "$source_line" == *"AC Power"* ]]; then
     BATT_IS_BATTERY=0
+    BATT_SRC="ac"
     if [[ -n "$pct" ]]; then
       BATT_TEXT="🔌 Đang cắm sạc (${pct}%)"
     else
@@ -420,13 +536,13 @@ read_battery_info() {
     fi
   elif [[ "$source_line" == *"Battery Power"* ]]; then
     BATT_IS_BATTERY=1
+    BATT_SRC="batt"
     BATT_TEXT="🔋 Đang dùng Pin (${pct:-?}%)"
   else
     BATT_TEXT="⚡ Không xác định được nguồn điện"
   fi
 }
 
-# Read Low Power / Power Mode across Battery & AC profiles and current active profile.
 PM_BATT_MODE=""
 PM_AC_MODE=""
 PM_LIVE_MODE=""
@@ -480,6 +596,31 @@ format_power_mode_label() {
   esac
 }
 
+# Run pmset lowpowermode with sudo -n fast path + optional interactive fallback.
+# Args: <scope_flag: -a|-b|-c> <value: 0|1> <allow_interactive: 0|1>
+run_pmset_lowpower() {
+  local scope="$1"
+  local val="$2"
+  local allow_interactive="${3:-0}"
+
+  if [[ "$CURRENT_UID" == "0" ]]; then
+    "$PMSET_BIN" "$scope" lowpowermode "$val" >/dev/null 2>&1
+    return $?
+  fi
+
+  if [[ -x "$SUDO_BIN" ]] && "$SUDO_BIN" -n "$PMSET_BIN" "$scope" lowpowermode "$val" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ "$allow_interactive" == "1" && -x "$SUDO_BIN" && -t 0 ]]; then
+    echo "🔐 Cần quyền quản trị để đổi Low Power Mode..."
+    "$SUDO_BIN" "$PMSET_BIN" "$scope" lowpowermode "$val"
+    return $?
+  fi
+
+  return 1
+}
+
 LPM_STATUS_TEXT=""
 LPM_NOTICE_TEXT=""
 
@@ -494,7 +635,6 @@ enable_low_power_mode() {
     return 0
   fi
 
-  # Check if all present profiles (Battery & AC, or live mode) are already in Low Power Mode (1)
   local already_on=0
   if [[ -n "$PM_BATT_MODE" && -n "$PM_AC_MODE" ]]; then
     [[ "$PM_BATT_MODE" == "1" && "$PM_AC_MODE" == "1" ]] && already_on=1
@@ -511,34 +651,438 @@ enable_low_power_mode() {
     return 0
   fi
 
-  local enabled=0
-  if [[ "$CURRENT_UID" == "0" ]]; then
-    if "$PMSET_BIN" -a lowpowermode 1 >/dev/null 2>&1; then
-      enabled=1
-    fi
-  else
-    # 1. Fast path: passwordless sudoers drop-in (/etc/sudoers.d/treo-lowpower)
-    if [[ -x "$SUDO_BIN" ]] && "$SUDO_BIN" -n "$PMSET_BIN" -a lowpowermode 1 >/dev/null 2>&1; then
-      enabled=1
-    elif [[ -x "$SUDO_BIN" && -t 0 ]]; then
-      # 2. Interactive fallback: Touch ID / password prompt
-      echo "🔐 Cần quyền quản trị để chuyển sang Low Power Mode..."
-      if "$SUDO_BIN" "$PMSET_BIN" -a lowpowermode 1; then
-        enabled=1
-        if [[ ! -f "$SUDOERS_FILE" ]]; then
-          LPM_NOTICE_TEXT="💡 Muốn bỏ qua bước xác nhận Touch ID cho các lần sau, chạy 1 lần: treo setup-lowpower"
-        fi
-      fi
-    fi
-  fi
-
-  if [[ "$enabled" == "1" ]]; then
+  if run_pmset_lowpower "-a" "1" "1"; then
     LPM_STATUS_TEXT="Low Power Mode (đã tự động bật cho cả Pin & Sạc)"
+    if [[ "$CURRENT_UID" != "0" && ! -f "$SUDOERS_FILE" ]]; then
+      LPM_NOTICE_TEXT="💡 Muốn bỏ qua bước xác nhận Touch ID cho các lần sau, chạy 1 lần: treo setup-lowpower"
+    fi
   else
     read_power_mode_info
     LPM_STATUS_TEXT="$(format_power_mode_label "$PM_LIVE_MODE") (⚠️ chưa bật được Low Power)"
     LPM_NOTICE_TEXT="⚠️  Không thể tự bật Low Power Mode do thiếu quyền sudo không mật khẩu. Chạy 1 lần: treo setup-lowpower"
   fi
+}
+
+restore_power_mode_from_values() {
+  local prev_batt="${1:-}"
+  local prev_ac="${2:-}"
+  local allow_interactive="${3:-0}"
+
+  if [[ "$prev_batt" == "0" ]]; then
+    run_pmset_lowpower "-b" "0" "$allow_interactive" || true
+  elif [[ "$prev_batt" == "1" ]]; then
+    run_pmset_lowpower "-b" "1" "$allow_interactive" || true
+  fi
+
+  if [[ "$prev_ac" == "0" ]]; then
+    run_pmset_lowpower "-c" "0" "$allow_interactive" || true
+  elif [[ "$prev_ac" == "1" ]]; then
+    run_pmset_lowpower "-c" "1" "$allow_interactive" || true
+  fi
+}
+
+get_audio_muted() {
+  [[ -x "$OSASCRIPT_BIN" ]] || { echo ""; return 0; }
+  "$OSASCRIPT_BIN" -e 'output muted of (get volume settings)' 2>/dev/null | tr -d '[:space:]' || true
+}
+
+set_audio_muted() {
+  local want="$1" # true | false
+  [[ -x "$OSASCRIPT_BIN" ]] || return 1
+  if [[ "$want" == "true" ]]; then
+    "$OSASCRIPT_BIN" -e 'set volume with output muted' >/dev/null 2>&1
+  else
+    "$OSASCRIPT_BIN" -e 'set volume without output muted' >/dev/null 2>&1
+  fi
+}
+
+send_notification() {
+  local title="$1"
+  local body="$2"
+  local notify_flag="${3:-1}"
+
+  [[ "$notify_flag" == "1" ]] || return 0
+  [[ "$NO_NOTIFY_ENV" != "1" ]] || return 0
+  [[ -x "$OSASCRIPT_BIN" ]] || return 0
+
+  # Escape backslashes and double quotes for AppleScript string literal
+  local esc_title esc_body
+  esc_title="${title//\\/\\\\}"
+  esc_title="${esc_title//\"/\\\"}"
+  esc_body="${body//\\/\\\\}"
+  esc_body="${esc_body//\"/\\\"}"
+
+  "$OSASCRIPT_BIN" -e "display notification \"${esc_body}\" with title \"${esc_title}\"" >/dev/null 2>&1 || true
+}
+
+# ==============================================================================
+# Session History Log (`treo log`)
+# ==============================================================================
+
+append_history() {
+  local start_epoch="$1"
+  local end_epoch="$2"
+  local reason="$3"
+  local start_batt="$4"
+  local end_batt="$5"
+  local power_src="$6"
+  local label="$7"
+
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+
+  local elapsed=$(( end_epoch - start_epoch ))
+  (( elapsed < 0 )) && elapsed=0
+
+  # Sanitize tabs/newlines in label
+  local safe_label
+  safe_label="$(printf '%s' "$label" | tr '\t\r\n' '   ')"
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$start_epoch" "$end_epoch" "$elapsed" "$reason" \
+    "${start_batt:--}" "${end_batt:--}" "${power_src:-unknown}" "$safe_label" \
+    >> "$HISTORY_FILE"
+  chmod 600 "$HISTORY_FILE"
+
+  # Keep history bounded
+  local line_count
+  line_count="$(wc -l < "$HISTORY_FILE" | tr -d '[:space:]')"
+  if (( line_count > HISTORY_MAX_LINES )); then
+    local tmp_hist
+    tmp_hist="$(mktemp "${STATE_DIR}/history.XXXXXX")"
+    tail -n "$HISTORY_MAX_LINES" "$HISTORY_FILE" > "$tmp_hist"
+    chmod 600 "$tmp_hist"
+    mv -f "$tmp_hist" "$HISTORY_FILE"
+  fi
+}
+
+format_reason_vi() {
+  case "${1:-}" in
+    expired) echo "hết giờ" ;;
+    stopped) echo "dừng tay" ;;
+    low_battery) echo "pin thấp" ;;
+    pid_exited) echo "PID xong" ;;
+    cmd_done) echo "lệnh xong" ;;
+    cmd_failed) echo "lệnh lỗi" ;;
+    replaced) echo "thay thế" ;;
+    *) echo "${1:-khác}" ;;
+  esac
+}
+
+show_history_log() {
+  local arg="${1:-10}"
+
+  if [[ "$arg" == "clear" ]]; then
+    acquire_lock
+    rm -f "$HISTORY_FILE"
+    release_lock
+    echo "🧹 Đã xóa lịch sử treo (${HISTORY_FILE})."
+    return 0
+  fi
+
+  if ! [[ "$arg" =~ ^[0-9]+$ ]] || (( 10#$arg < 1 || 10#$arg > 200 )); then
+    die "❌ Tham số không hợp lệ cho 'treo log': '${arg}' (nhập số dòng 1-200 hoặc 'clear')."
+  fi
+  local limit=$(( 10#$arg ))
+
+  if [[ ! -s "$HISTORY_FILE" ]]; then
+    echo "📒 Chưa có lịch sử phiên treo nào."
+    return 0
+  fi
+
+  echo "📒 Lịch sử ${limit} phiên treo gần nhất:"
+  echo "--------------------------------------------------------------------------------"
+  printf '%-21s | %-13s | %-23s | %-10s | %s\n' "Thời gian" "Thực chạy" "Pin (hao hụt)" "Kết thúc" "Mục tiêu"
+  echo "--------------------------------------------------------------------------------"
+
+  local start_e end_e elapsed reason sb eb psrc lbl
+  local start_s end_s dur_s batt_s reason_s rate_s drain
+  while IFS=$'\t' read -r start_e end_e elapsed reason sb eb psrc lbl; do
+    [[ "$start_e" =~ ^[0-9]+$ && "$end_e" =~ ^[0-9]+$ && "$elapsed" =~ ^[0-9]+$ ]] || continue
+    start_s="$(date -r "$start_e" "+%d/%m %H:%M")"
+    end_s="$(date -r "$end_e" "+%H:%M")"
+    dur_s="$(format_duration "$elapsed")"
+    reason_s="$(format_reason_vi "$reason")"
+
+    if [[ "$sb" =~ ^[0-9]+$ && "$eb" =~ ^[0-9]+$ ]]; then
+      drain=$(( sb - eb ))
+      if (( drain > 0 && elapsed >= 60 )); then
+        rate_s="$(LC_ALL=C awk -v d="$drain" -v e="$elapsed" 'BEGIN { printf "%.1f%%/h", (d * 3600.0) / e }')"
+        batt_s="${sb}%→${eb}% (-${drain}%, ${rate_s})"
+      elif (( drain < 0 )); then
+        batt_s="${sb}%→${eb}% (+$(( -drain ))% sạc)"
+      else
+        batt_s="${sb}%→${eb}% (0%)"
+      fi
+    elif [[ "$psrc" == "ac" ]]; then
+      batt_s="🔌 AC"
+    else
+      batt_s="-"
+    fi
+
+    printf '%-21s | %-13s | %-23s | %-10s | %s\n' \
+      "${start_s}→${end_s}" "$dur_s" "$batt_s" "$reason_s" "$lbl"
+  done < <(tail -n "$limit" "$HISTORY_FILE")
+}
+
+# ==============================================================================
+# Session Finalization & Stop Logic
+# ==============================================================================
+
+# Must be called under lock with valid loaded STATE_*.
+# Args: <reason> <record_history: 0|1> <do_restore: 0|1> <allow_interactive_sudo: 0|1> <kill_watch: 0|1>
+finalize_session_locked() {
+  local reason="$1"
+  local record_history="${2:-1}"
+  local do_restore="${3:-1}"
+  local allow_interactive="${4:-0}"
+  local kill_watch="${5:-1}"
+
+  local now
+  now="$(date +%s)"
+
+  if [[ "$kill_watch" == "1" && -n "$STATE_WATCH_PID" && "$STATE_WATCH_PID" != "$$" ]]; then
+    if is_watchdog_pid_alive "$STATE_WATCH_PID" "$STATE_SESSION_ID"; then
+      kill "$STATE_WATCH_PID" 2>/dev/null || true
+    fi
+  fi
+
+  if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
+    kill "$STATE_PID" 2>/dev/null || true
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID" || break
+      LC_ALL=C sleep 0.05
+    done
+    if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
+      kill -9 "$STATE_PID" 2>/dev/null || true
+      LC_ALL=C sleep 0.1
+    fi
+  fi
+
+  read_battery_info
+
+  if [[ "$record_history" == "1" ]]; then
+    append_history "$STATE_START_EPOCH" "$now" "$reason" \
+      "$STATE_START_BATT" "$BATT_PCT" "${STATE_START_POWER_SRC:-$BATT_SRC}" "$STATE_LABEL"
+  fi
+
+  if [[ "$do_restore" == "1" ]]; then
+    if [[ "$STATE_RESTORE_POWER" == "1" ]]; then
+      restore_power_mode_from_values "$STATE_PREV_BATT_LPM" "$STATE_PREV_AC_LPM" "$allow_interactive"
+    fi
+    if [[ "$STATE_MUTED" == "1" && "$STATE_PREV_MUTED" == "false" ]]; then
+      set_audio_muted "false" || true
+    fi
+  fi
+
+  clear_state
+}
+
+stop_active_locked() {
+  local quiet="${1:-0}"
+  local only_if_session="${2:-}"
+  local reason="${3:-stopped}"
+  local record_history="${4:-1}"
+  local do_restore="${5:-1}"
+
+  if load_state; then
+    if [[ -n "$only_if_session" && "$STATE_SESSION_ID" != "$only_if_session" ]]; then
+      return 0
+    fi
+
+    if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
+      local stopped_pid="$STATE_PID"
+      local restored_pm="$STATE_RESTORE_POWER"
+      local unmuted=0
+      [[ "$STATE_MUTED" == "1" && "$STATE_PREV_MUTED" == "false" ]] && unmuted=1
+
+      finalize_session_locked "$reason" "$record_history" "$do_restore" "1" "1"
+
+      if [[ "$quiet" != "1" ]]; then
+        echo "🛑 Đã dừng chế độ treo (PID ${stopped_pid}). Máy sẽ tự ngủ bình thường theo cài đặt macOS."
+        if [[ "$do_restore" == "1" && "$restored_pm" == "1" ]]; then
+          echo "   ⚡ Đã khôi phục chế độ nguồn trước đó."
+        fi
+        if [[ "$do_restore" == "1" && "$unmuted" == "1" ]]; then
+          echo "   🔊 Đã bật lại âm thanh loa."
+        fi
+      fi
+      return 0
+    fi
+  fi
+
+  if [[ -z "$only_if_session" ]]; then
+    clear_state
+    if [[ "$quiet" != "1" ]]; then
+      echo "ℹ️  Hiện không có phiên treo nào đang chạy."
+    fi
+  fi
+  return 0
+}
+
+stop_active() {
+  local quiet="${1:-0}"
+  acquire_lock
+  stop_active_locked "$quiet" "" "stopped" "1" "1"
+  release_lock
+}
+
+# ==============================================================================
+# Detached Background Watchdog (`treo __watch <session_id>`)
+# ==============================================================================
+
+run_watchdog() {
+  local target_session="${1:-}"
+  [[ -n "$target_session" ]] || exit 0
+
+  watchdog_terminate() {
+    if [[ -n "$WATCH_SLEEP_PID" ]]; then
+      kill "$WATCH_SLEEP_PID" 2>/dev/null || true
+    fi
+    exit 0
+  }
+  trap watchdog_terminate INT TERM
+
+  # Wait briefly for start_treo to finish writing WATCH_PID
+  LC_ALL=C sleep 0.2
+
+  local min_batt poll_batt poll_pid mode caff_pid end_epoch secs target_pid notify_flag label
+  local sleep_chunk now rem
+
+  while true; do
+    if ! load_state || [[ "$STATE_SESSION_ID" != "$target_session" ]]; then
+      exit 0
+    fi
+
+    caff_pid="$STATE_PID"
+    mode="$STATE_MODE"
+    end_epoch="$STATE_END_EPOCH"
+    secs="$STATE_SECONDS"
+    target_pid="$STATE_TARGET_PID"
+    min_batt="$STATE_MIN_BATTERY"
+    notify_flag="$STATE_NOTIFY"
+    label="$STATE_LABEL"
+
+    # 1. Check if caffeinate already finished naturally
+    if ! is_treo_pid_alive "$caff_pid" "$secs" "$mode" "$target_pid"; then
+      acquire_lock
+      if load_state && [[ "$STATE_SESSION_ID" == "$target_session" ]]; then
+        local finish_reason="expired"
+        local notify_msg="Phiên treo (${label}) đã kết thúc. Máy sẽ tự ngủ bình thường."
+        if [[ "$mode" == "pid" ]]; then
+          finish_reason="pid_exited"
+          notify_msg="Tiến trình PID ${target_pid} đã kết thúc. Đã tắt chế độ treo."
+        elif [[ "$mode" == "cmd" ]]; then
+          finish_reason="cmd_done"
+          notify_msg="Phiên chạy ${label} đã kết thúc."
+        fi
+        finalize_session_locked "$finish_reason" "1" "1" "0" "0"
+        release_lock
+        send_notification "treo — Hoàn tất" "$notify_msg" "$notify_flag"
+      else
+        release_lock
+      fi
+      exit 0
+    fi
+
+    # 2. Check battery threshold guard (--min-battery)
+    if (( min_batt > 0 )); then
+      read_battery_info
+      if [[ "$BATT_IS_BATTERY" == "1" && "$BATT_PCT" =~ ^[0-9]+$ ]] && (( BATT_PCT <= min_batt )); then
+        acquire_lock
+        if load_state && [[ "$STATE_SESSION_ID" == "$target_session" ]]; then
+          finalize_session_locked "low_battery" "1" "1" "0" "0"
+          release_lock
+          send_notification "treo — Bảo vệ pin" \
+            "Pin còn ${BATT_PCT}% (<= ${min_batt}%). Đã tự dừng treo để máy ngủ an toàn." \
+            "$notify_flag"
+        else
+          release_lock
+        fi
+        exit 0
+      fi
+    fi
+
+    # 3. Compute optimal battery-friendly sleep duration (0 wasted wakeups when possible!)
+    now="$(date +%s)"
+    poll_batt="$BATT_POLL_INTERVAL"
+    poll_pid="$PID_POLL_INTERVAL"
+    [[ "$poll_batt" =~ ^[0-9]+$ ]] || poll_batt=60
+    [[ "$poll_pid" =~ ^[0-9]+$ ]] || poll_pid=5
+    (( poll_batt < 1 )) && poll_batt=1
+    (( poll_pid < 1 )) && poll_pid=1
+
+    if [[ "$mode" == "pid" || "$mode" == "cmd" ]]; then
+      sleep_chunk="$poll_pid"
+      if (( min_batt > 0 && poll_batt < sleep_chunk )); then
+        sleep_chunk="$poll_batt"
+      fi
+    else
+      rem=$(( end_epoch - now + 1 ))
+      (( rem < 1 )) && rem=1
+      if (( min_batt > 0 )); then
+        if (( rem < poll_batt )); then
+          sleep_chunk="$rem"
+        else
+          sleep_chunk="$poll_batt"
+        fi
+      else
+        # Zero polling wakeups until timer expiry!
+        sleep_chunk="$rem"
+      fi
+    fi
+
+    LC_ALL=C sleep "$sleep_chunk" &
+    WATCH_SLEEP_PID=$!
+    wait "$WATCH_SLEEP_PID" 2>/dev/null || true
+    WATCH_SLEEP_PID=""
+  done
+}
+
+# ==============================================================================
+# Low Power Subcommands & Sudoers Helpers
+# ==============================================================================
+
+cmd_lowpower() {
+  local sub="${1:-status}"
+  local scope="${2:--a}"
+
+  case "$scope" in
+    -a|-b|-c) ;;
+    *) die "❌ Phạm vi không hợp lệ: '${scope}'. Dùng -a (cả 2), -b (chỉ Pin), hoặc -c (chỉ Sạc)." ;;
+  esac
+
+  read_power_mode_info
+  if [[ "$PM_SUPPORTED" != "1" ]]; then
+    die "ℹ️  Máy này không hỗ trợ Low Power Mode qua pmset."
+  fi
+
+  case "$sub" in
+    status)
+      echo "⚡ Chế độ nguồn hiện tại:"
+      echo "   Đang dùng : $(format_power_mode_label "$PM_LIVE_MODE")"
+      [[ -n "$PM_BATT_MODE" ]] && echo "   Khi dùng Pin (-b) : $(format_power_mode_label "$PM_BATT_MODE")"
+      [[ -n "$PM_AC_MODE" ]] && echo "   Khi cắm Sạc  (-c) : $(format_power_mode_label "$PM_AC_MODE")"
+      ;;
+    on|1)
+      if run_pmset_lowpower "$scope" "1" "1"; then
+        echo "✅ Đã BẬT Low Power Mode (phạm vi: ${scope})."
+      else
+        die "❌ Không thể bật Low Power Mode. Chạy 1 lần: treo setup-lowpower"
+      fi
+      ;;
+    off|0)
+      if run_pmset_lowpower "$scope" "0" "1"; then
+        echo "✅ Đã TẮT Low Power Mode — trở về chế độ Automatic (phạm vi: ${scope})."
+      else
+        die "❌ Không thể tắt Low Power Mode. Chạy 1 lần: treo setup-lowpower"
+      fi
+      ;;
+    *)
+      die "❌ Tham số không hợp lệ: 'treo lowpower ${sub}'. Dùng: on | off | status"
+      ;;
+  esac
 }
 
 setup_lowpower_sudoers() {
@@ -591,7 +1135,7 @@ EOF
   fi
 
   echo "✅ Đã cài xong ${SUDOERS_FILE} (đã kiểm tra cú pháp bằng visudo)."
-  echo "   Từ giờ gõ 'treo 3' sẽ tự chuyển sang Low Power Mode mà không cần chạm Touch ID."
+  echo "   Từ giờ 'treo 3' và 'treo lowpower on|off' chạy tức thì không cần chạm Touch ID."
   echo "   Muốn gỡ bất cứ lúc nào: treo remove-lowpower"
 }
 
@@ -610,10 +1154,17 @@ remove_lowpower_sudoers() {
   echo "🗑️  Đã gỡ ${SUDOERS_FILE}."
 }
 
+# ==============================================================================
+# Warnings & Status
+# ==============================================================================
+
 warn_if_low_battery() {
   local seconds="$1"
+  local min_batt="${2:-0}"
   if [[ "$BATT_IS_BATTERY" == "1" && "$BATT_PCT" =~ ^[0-9]+$ ]]; then
-    if (( BATT_PCT < 25 )); then
+    if (( min_batt > 0 && BATT_PCT <= min_batt )); then
+      echo "⚠️  Pin hiện tại (${BATT_PCT}%) đã <= ngưỡng --min-battery (${min_batt}%)!"
+    elif (( BATT_PCT < 25 )); then
       echo "⚠️  Pin đang thấp (${BATT_PCT}%). Khi pin cạn tới ngưỡng tới hạn, macOS sẽ bắt buộc ngủ bất chấp 'treo' — nên cắm sạc."
     elif (( seconds >= 14400 && BATT_PCT < 50 )); then
       echo "💡 Đang treo dài (>= 4 giờ) khi pin ở mức ${BATT_PCT}% — cân nhắc cắm sạc để không bị ngủ giữa chừng."
@@ -643,12 +1194,10 @@ warn_if_display_assertion() {
     [[ -n "$app" ]] || continue
     if [[ "$app" == "Antigravity" ]]; then
       has_antigravity=1
+    elif [[ -z "$other_apps" ]]; then
+      other_apps="$app"
     else
-      if [[ -z "$other_apps" ]]; then
-        other_apps="$app"
-      else
-        other_apps="${other_apps}, ${app}"
-      fi
+      other_apps="${other_apps}, ${app}"
     fi
   done <<< "$apps"
 
@@ -670,27 +1219,39 @@ show_status() {
     pm_line="$(format_power_mode_label "$PM_LIVE_MODE")"
   fi
 
-  if load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS"; then
-    local now rem end_str rem_text
+  if load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
+    local now rem end_str rem_text target_name
     now="$(date +%s)"
-    rem=$(( STATE_END_EPOCH - now ))
-    end_str="$(date -r "$STATE_END_EPOCH" "+%H:%M (%d/%m)")"
-    if (( rem > 0 )); then
-      rem_text="$(format_duration "$rem") (tự tắt lúc ${end_str})"
-    else
-      rem_text="Sắp tự tắt (đang chờ timer kết thúc)"
-    fi
+
     echo "✅ Đang treo máy (caffeinate -i | PID ${STATE_PID})"
-    echo "   Thời lượng đặt : ${STATE_LABEL:-$(format_duration "${STATE_SECONDS:-0}")}"
-    echo "   Còn lại        : ${rem_text}"
+    if [[ "$STATE_MODE" == "pid" ]]; then
+      target_name="$(ps -p "$STATE_TARGET_PID" -o comm= 2>/dev/null | xargs basename 2>/dev/null || echo "PID ${STATE_TARGET_PID}")"
+      echo "   Chế độ         : Bám theo PID ${STATE_TARGET_PID} (${target_name})"
+      echo "   Đã chạy        : $(format_duration "$(( now - STATE_START_EPOCH ))")"
+    elif [[ "$STATE_MODE" == "cmd" ]]; then
+      echo "   Chế độ         : Đang chạy ${STATE_LABEL}"
+      echo "   Đã chạy        : $(format_duration "$(( now - STATE_START_EPOCH ))")"
+    else
+      rem=$(( STATE_END_EPOCH - now ))
+      end_str="$(date -r "$STATE_END_EPOCH" "+%H:%M (%d/%m)")"
+      if (( rem > 0 )); then
+        rem_text="$(format_duration "$rem") (tự tắt lúc ${end_str})"
+      else
+        rem_text="Sắp tự tắt (đang chờ timer kết thúc)"
+      fi
+      echo "   Thời lượng đặt : ${STATE_LABEL:-$(format_duration "${STATE_SECONDS:-0}")}"
+      echo "   Còn lại        : ${rem_text}"
+    fi
     echo "   Nguồn điện     : ${BATT_TEXT}"
     [[ -n "$pm_line" ]] && echo "   Chế độ nguồn   : ${pm_line}"
+    (( STATE_MIN_BATTERY > 0 )) && echo "   Bảo vệ pin     : Tự dừng khi pin <= ${STATE_MIN_BATTERY}%"
+    [[ "$STATE_RESTORE_POWER" == "1" ]] && echo "   Khôi phục nguồn: Tự trả về chế độ trước khi treo"
+    [[ "$STATE_MUTED" == "1" ]] && echo "   Âm thanh       : Đang tắt tiếng (--mute)"
     warn_if_display_assertion
   else
-    # Clean stale state file if present
     if [[ -f "$STATE_FILE" ]]; then
       acquire_lock
-      if ! (load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS"); then
+      if ! { load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; }; then
         clear_state
       fi
       release_lock
@@ -698,119 +1259,422 @@ show_status() {
     echo "💤 Không có phiên treo nào đang chạy."
     echo "   Nguồn điện     : ${BATT_TEXT}"
     [[ -n "$pm_line" ]] && echo "   Chế độ nguồn   : ${pm_line}"
-    echo "   Dùng 'treo 3' (3 giờ) hoặc 'treo 6' (6 giờ) để bắt đầu."
+    echo "   Dùng 'treo 3' (3 giờ), 'treo 23:30', hoặc 'treo --help' để xem thêm."
   fi
 }
 
-start_treo() {
-  local raw_duration="$1"
-  local no_off="$2"
-  local delay="$3"
-  local no_low_power="$4"
+# ==============================================================================
+# Core Execution: Start Timer / Until / Extend / PID / Foreground Command
+# ==============================================================================
 
-  local parsed
-  parsed="$(parse_duration_to_seconds "$raw_duration")"
-  case "$parsed" in
-    ERR_ZERO)
-      stop_active 0
-      return 0
-      ;;
-    ERR_TOO_SMALL)
-      die "❌ Thời lượng '${raw_duration}' quá ngắn (tối thiểu 1 giây)."
-      ;;
-    ERR_TOO_LARGE)
-      die "❌ Thời lượng '${raw_duration}' quá lớn (tối đa 720 giờ / 30 ngày)."
-      ;;
-    ERR_INVALID)
-      die "❌ Thời lượng không hợp lệ: '${raw_duration}'. Ví dụ đúng: treo 3, treo 6, treo 0.5, treo 1h30m"
-      ;;
-  esac
+run_countdown_and_display_off() {
+  local session_id="$1"
+  local delay="$2"
 
-  local seconds="$parsed"
-  local label
-  label="$(format_duration "$seconds")"
+  COUNTDOWN_SESSION_ID="$session_id"
+  COUNTDOWN_SLEEP_PID=""
 
-  # Enable Low Power Mode before spawning caffeinate (so interactive sudo cancellation won't leak caffeinate)
+  cancel_during_countdown() {
+    trap - INT TERM
+    if [[ -n "$COUNTDOWN_SLEEP_PID" ]]; then
+      kill "$COUNTDOWN_SLEEP_PID" 2>/dev/null || true
+      wait "$COUNTDOWN_SLEEP_PID" 2>/dev/null || true
+      COUNTDOWN_SLEEP_PID=""
+    fi
+    acquire_lock
+    stop_active_locked 1 "$COUNTDOWN_SESSION_ID" "stopped" "0" "1"
+    release_lock
+    echo ""
+    echo "⛔ Đã hủy treo (ngắt đếm ngược). Màn hình giữ nguyên và tiến trình giữ thức đã được dừng."
+    exit 130
+  }
+  trap cancel_during_countdown INT TERM
+
+  if [[ "$delay" != "0" ]]; then
+    echo "🌙 Tắt màn hình sau ${delay} giây... (Ctrl+C để hủy)"
+    LC_ALL=C sleep "$delay" &
+    COUNTDOWN_SLEEP_PID=$!
+    wait "$COUNTDOWN_SLEEP_PID" 2>/dev/null || true
+    COUNTDOWN_SLEEP_PID=""
+  fi
+
+  trap - INT TERM
+  COUNTDOWN_SESSION_ID=""
+  "$PMSET_BIN" displaysleepnow
+}
+
+start_background_session() {
+  local mode="$1"            # timer | pid
+  local seconds="$2"         # >0 for timer, 0 for pid
+  local label="$3"
+  local target_pid="$4"      # empty for timer
+  local no_off="$5"
+  local delay="$6"
+  local no_low_power="$7"
+  local restore_power="$8"
+  local min_battery="$9"
+  local want_mute="${10}"
+  local notify_flag="${11}"
+  local is_extend="${12:-0}"
+
+  # Validate target PID early
+  if [[ "$mode" == "pid" ]]; then
+    if ! [[ "$target_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$target_pid" 2>/dev/null; then
+      die "❌ Không tìm thấy tiến trình đang chạy với PID '${target_pid}'."
+    fi
+  fi
+
+  # Pre-check battery if --min-battery is set and currently on battery
+  read_battery_info
+  if (( min_battery > 0 )) && [[ "$BATT_IS_BATTERY" == "1" && "$BATT_PCT" =~ ^[0-9]+$ ]] && (( BATT_PCT <= min_battery )); then
+    die "❌ Pin hiện tại (${BATT_PCT}%) đã <= ngưỡng bảo vệ --min-battery (${min_battery}%). Hãy cắm sạc hoặc giảm ngưỡng."
+  fi
+
+  # Snapshot original power mode BEFORE changing it (or inherit from active session on extend/replace)
+  local prev_batt_lpm="" prev_ac_lpm=""
+  local prev_muted=""
+  local inherited_start_epoch="" inherited_start_batt="" inherited_start_src=""
+  local old_had_restore=0 old_had_mute=0 old_prev_batt="" old_prev_ac="" old_prev_muted=""
+
+  acquire_lock
+  if load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
+    old_had_restore="$STATE_RESTORE_POWER"
+    old_prev_batt="$STATE_PREV_BATT_LPM"
+    old_prev_ac="$STATE_PREV_AC_LPM"
+    old_had_mute="$STATE_MUTED"
+    old_prev_muted="$STATE_PREV_MUTED"
+    if [[ "$is_extend" == "1" ]]; then
+      inherited_start_epoch="$STATE_START_EPOCH"
+      inherited_start_batt="$STATE_START_BATT"
+      inherited_start_src="$STATE_START_POWER_SRC"
+    fi
+  fi
+  release_lock
+
+  # Decide power mode state
+  read_power_mode_info
+  if [[ "$old_had_restore" == "1" ]]; then
+    prev_batt_lpm="$old_prev_batt"
+    prev_ac_lpm="$old_prev_ac"
+  else
+    prev_batt_lpm="$PM_BATT_MODE"
+    prev_ac_lpm="$PM_AC_MODE"
+  fi
+
   if [[ "$no_low_power" == "0" ]]; then
     enable_low_power_mode
   else
-    read_power_mode_info
+    if [[ "$old_had_restore" == "1" ]]; then
+      restore_power_mode_from_values "$old_prev_batt" "$old_prev_ac" "1"
+      read_power_mode_info
+    fi
     LPM_STATUS_TEXT="$(format_power_mode_label "$PM_LIVE_MODE") (giữ nguyên do --no-low-power)"
     LPM_NOTICE_TEXT=""
   fi
 
+  # Decide audio mute state
+  local muted_active=0
+  if [[ "$want_mute" == "1" ]]; then
+    if [[ "$old_had_mute" == "1" ]]; then
+      prev_muted="$old_prev_muted"
+      muted_active=1
+    else
+      prev_muted="$(get_audio_muted)"
+      if set_audio_muted "true"; then
+        muted_active=1
+      fi
+    fi
+  elif [[ "$old_had_mute" == "1" && "$old_prev_muted" == "false" ]]; then
+    set_audio_muted "false" || true
+  fi
+
+  # Re-acquire lock to atomically swap session
   acquire_lock
 
-  # Cleanly replace any previous treo session
-  stop_active_locked 1
+  # Stop previous session (do NOT restore power/mute since we handled inheritance above; skip log on extend)
+  local log_old=1
+  [[ "$is_extend" == "1" ]] && log_old=0
+  stop_active_locked 1 "" "replaced" "$log_old" "0"
 
-  local start_epoch end_epoch pid
-  start_epoch="$(date +%s)"
-  end_epoch=$(( start_epoch + seconds ))
+  local now start_epoch end_epoch session_id caff_pid watch_pid
+  now="$(date +%s)"
+  if [[ "$is_extend" == "1" && -n "$inherited_start_epoch" ]]; then
+    start_epoch="$inherited_start_epoch"
+  else
+    start_epoch="$now"
+  fi
 
-  # Detach all standard streams so parent subshells / command substitutions never hang waiting for EOF
-  nohup "$CAFFEINATE_BIN" -i -t "$seconds" 0</dev/null 1>/dev/null 2>&1 &
-  pid=$!
-  disown "$pid" 2>/dev/null || true
+  if [[ "$mode" == "timer" ]]; then
+    end_epoch=$(( now + seconds ))
+  else
+    end_epoch=0
+  fi
+
+  session_id="${now}-$$-${RANDOM}"
+
+  # Launch caffeinate detached
+  if [[ "$mode" == "pid" ]]; then
+    nohup "$CAFFEINATE_BIN" -i -w "$target_pid" 0</dev/null 1>/dev/null 2>&1 &
+  else
+    nohup "$CAFFEINATE_BIN" -i -t "$seconds" 0</dev/null 1>/dev/null 2>&1 &
+  fi
+  caff_pid=$!
+  disown "$caff_pid" 2>/dev/null || true
 
   LC_ALL=C sleep 0.1
-  if ! is_treo_pid_alive "$pid" "$seconds"; then
+  if ! is_treo_pid_alive "$caff_pid" "$seconds" "$mode" "$target_pid"; then
     release_lock
     die "❌ Không khởi động được caffeinate."
   fi
 
-  write_state_atomic "$pid" "$start_epoch" "$end_epoch" "$seconds" "$label"
+  # Launch detached watchdog (handles natural expiry logging, --min-battery, --restore-power, --mute, notifications)
+  nohup "$SELF_BIN" __watch "$session_id" 0</dev/null 1>/dev/null 2>&1 &
+  watch_pid=$!
+  disown "$watch_pid" 2>/dev/null || true
+
+  read_battery_info
+  W_SESSION_ID="$session_id"
+  W_PID="$caff_pid"
+  W_WATCH_PID="$watch_pid"
+  W_MODE="$mode"
+  W_TARGET_PID="$target_pid"
+  W_START_EPOCH="$start_epoch"
+  W_END_EPOCH="$end_epoch"
+  W_SECONDS="$seconds"
+  W_LABEL="$label"
+  W_START_BATT="${inherited_start_batt:-$BATT_PCT}"
+  W_START_POWER_SRC="${inherited_start_src:-$BATT_SRC}"
+  W_MIN_BATTERY="$min_battery"
+  W_RESTORE_POWER="$restore_power"
+  W_PREV_BATT_LPM="$prev_batt_lpm"
+  W_PREV_AC_LPM="$prev_ac_lpm"
+  W_MUTED="$muted_active"
+  W_PREV_MUTED="$prev_muted"
+  W_NOTIFY="$notify_flag"
+
+  write_state_atomic
   release_lock
 
-  local end_str
-  end_str="$(date -r "$end_epoch" "+%H:%M (%d/%m)")"
-  read_battery_info
-
-  echo "☕ Đã bật treo máy ${label} — tự tắt lúc ${end_str}"
-  echo "   PID            : ${pid} (chạy nền, đóng Terminal vẫn giữ thức)"
+  local end_str target_name
+  if [[ "$mode" == "pid" ]]; then
+    target_name="$(ps -p "$target_pid" -o comm= 2>/dev/null | xargs basename 2>/dev/null || echo "PID ${target_pid}")"
+    echo "☕ Đã bật treo máy bám theo PID ${target_pid} (${target_name}) — xong việc tự ngủ"
+  else
+    end_str="$(date -r "$end_epoch" "+%H:%M (%d/%m)")"
+    if [[ "$is_extend" == "1" ]]; then
+      echo "⏱️  Đã gia hạn treo máy — còn $(format_duration "$seconds") (tự tắt lúc ${end_str})"
+    else
+      echo "☕ Đã bật treo máy ${label} — tự tắt lúc ${end_str}"
+    fi
+  fi
+  echo "   PID            : ${caff_pid} (chạy nền, đóng Terminal vẫn giữ thức)"
   echo "   Nguồn điện     : ${BATT_TEXT}"
   [[ -n "$LPM_STATUS_TEXT" ]] && echo "   Chế độ nguồn   : ${LPM_STATUS_TEXT}"
+  (( min_battery > 0 )) && echo "   Bảo vệ pin     : Tự dừng khi pin <= ${min_battery}%"
+  [[ "$restore_power" == "1" ]] && echo "   Khôi phục nguồn: Sẽ tự trả về chế độ cũ khi xong"
+  [[ "$muted_active" == "1" ]] && echo "   Âm thanh       : Đã tắt tiếng loa (--mute)"
   echo "   Lưu ý          : Giữ nắp máy mở. Hủy sớm: treo stop | Trạng thái: treo status"
   [[ -n "$LPM_NOTICE_TEXT" ]] && echo "${LPM_NOTICE_TEXT}"
-  warn_if_low_battery "$seconds"
+  warn_if_low_battery "$seconds" "$min_battery"
   warn_if_display_assertion
 
   if [[ "$no_off" == "0" ]]; then
-    COUNTDOWN_PID="$pid"
-    COUNTDOWN_SLEEP_PID=""
-
-    # If interrupted (Ctrl+C / SIGTERM) during countdown, roll back the session cleanly instead of leaking caffeinate
-    cancel_during_countdown() {
-      trap - INT TERM
-      if [[ -n "$COUNTDOWN_SLEEP_PID" ]]; then
-        kill "$COUNTDOWN_SLEEP_PID" 2>/dev/null || true
-        wait "$COUNTDOWN_SLEEP_PID" 2>/dev/null || true
-        COUNTDOWN_SLEEP_PID=""
-      fi
-      acquire_lock
-      stop_active_locked 1 "$COUNTDOWN_PID"
-      release_lock
-      echo ""
-      echo "⛔ Đã hủy treo (ngắt đếm ngược). Màn hình giữ nguyên và tiến trình giữ thức đã được dừng."
-      exit 130
-    }
-    trap cancel_during_countdown INT TERM
-
-    if [[ "$delay" != "0" ]]; then
-      echo "🌙 Tắt màn hình sau ${delay} giây... (Ctrl+C để hủy)"
-      LC_ALL=C sleep "$delay" &
-      COUNTDOWN_SLEEP_PID=$!
-      wait "$COUNTDOWN_SLEEP_PID" 2>/dev/null || true
-      COUNTDOWN_SLEEP_PID=""
-    fi
-
-    trap - INT TERM
-    COUNTDOWN_PID=""
-    "$PMSET_BIN" displaysleepnow
+    run_countdown_and_display_off "$session_id" "$delay"
   fi
 }
 
+extend_active_session() {
+  local add_raw="$1"
+  local no_off="$2"
+  local delay="$3"
+  local no_low_power="$4"
+  local override_restore="$5"
+  local override_min_batt="$6"
+  local override_mute="$7"
+  local notify_flag="$8"
+
+  local add_secs
+  add_secs="$(parse_duration_to_seconds "$add_raw")"
+  case "$add_secs" in
+    ERR_ZERO|ERR_TOO_SMALL)
+      die "❌ Thời lượng gia hạn '${add_raw}' quá ngắn (tối thiểu 1 giây)."
+      ;;
+    ERR_TOO_LARGE)
+      die "❌ Thời lượng gia hạn '${add_raw}' quá lớn."
+      ;;
+    ERR_INVALID)
+      die "❌ Thời lượng gia hạn không hợp lệ: '+${add_raw}'. Ví dụ đúng: treo +1, treo +30m"
+      ;;
+  esac
+
+  acquire_lock
+  if ! { load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; }; then
+    release_lock
+    die "❌ Hiện không có phiên treo nào đang chạy để gia hạn. Hãy dùng 'treo 3' để bắt đầu."
+  fi
+  if [[ "$STATE_MODE" != "timer" ]]; then
+    release_lock
+    die "❌ Phiên hiện tại đang chạy chế độ '${STATE_MODE}', không thể gia hạn bằng '+${add_raw}'."
+  fi
+
+  local now rem new_secs eff_restore eff_min_batt eff_mute
+  now="$(date +%s)"
+  rem=$(( STATE_END_EPOCH - now ))
+  (( rem < 0 )) && rem=0
+  new_secs=$(( rem + add_secs ))
+  if (( new_secs > MAX_SECONDS )); then
+    release_lock
+    die "❌ Tổng thời lượng sau khi gia hạn vượt quá giới hạn tối đa (720 giờ)."
+  fi
+
+  eff_restore="$STATE_RESTORE_POWER"
+  [[ "$override_restore" == "1" ]] && eff_restore="1"
+  eff_min_batt="$STATE_MIN_BATTERY"
+  (( override_min_batt > 0 )) && eff_min_batt="$override_min_batt"
+  eff_mute="$STATE_MUTED"
+  [[ "$override_mute" == "1" ]] && eff_mute="1"
+  release_lock
+
+  local new_label
+  new_label="$(format_duration "$new_secs")"
+
+  start_background_session "timer" "$new_secs" "$new_label" "" \
+    "$no_off" "$delay" "$no_low_power" "$eff_restore" "$eff_min_batt" "$eff_mute" "$notify_flag" "1"
+}
+
+run_wrapped_command() {
+  local want_off="$1"
+  local delay="$2"
+  local no_low_power="$3"
+  local restore_power="$4"
+  local min_battery="$5"
+  local want_mute="$6"
+  local notify_flag="$7"
+  shift 7
+
+  (( $# > 0 )) || die "❌ Thiếu lệnh cần chạy sau '--'. Ví dụ: treo -- npm run build"
+
+  read_battery_info
+  if (( min_battery > 0 )) && [[ "$BATT_IS_BATTERY" == "1" && "$BATT_PCT" =~ ^[0-9]+$ ]] && (( BATT_PCT <= min_battery )); then
+    die "❌ Pin hiện tại (${BATT_PCT}%) đã <= ngưỡng bảo vệ --min-battery (${min_battery}%)."
+  fi
+
+  read_power_mode_info
+  local prev_batt_lpm="$PM_BATT_MODE"
+  local prev_ac_lpm="$PM_AC_MODE"
+
+  if [[ "$no_low_power" == "0" ]]; then
+    enable_low_power_mode
+  else
+    LPM_STATUS_TEXT="$(format_power_mode_label "$PM_LIVE_MODE") (giữ nguyên do --no-low-power)"
+    LPM_NOTICE_TEXT=""
+  fi
+
+  local muted_active=0 prev_muted=""
+  if [[ "$want_mute" == "1" ]]; then
+    prev_muted="$(get_audio_muted)"
+    if set_audio_muted "true"; then
+      muted_active=1
+    fi
+  fi
+
+  local now session_id caff_pid label cmd_name
+  now="$(date +%s)"
+  session_id="${now}-$$-${RANDOM}"
+  cmd_name="$1"
+  label="lệnh: ${cmd_name}"
+
+  acquire_lock
+  stop_active_locked 1 "" "replaced" "1" "1"
+
+  # Keep awake while this wrapper PID lives
+  nohup "$CAFFEINATE_BIN" -i -w "$$" 0</dev/null 1>/dev/null 2>&1 &
+  caff_pid=$!
+  disown "$caff_pid" 2>/dev/null || true
+
+  LC_ALL=C sleep 0.1
+  if ! is_treo_pid_alive "$caff_pid" "0" "cmd" "$$"; then
+    release_lock
+    die "❌ Không khởi động được caffeinate."
+  fi
+
+  local watch_pid=""
+  if (( min_battery > 0 )); then
+    nohup "$SELF_BIN" __watch "$session_id" 0</dev/null 1>/dev/null 2>&1 &
+    watch_pid=$!
+    disown "$watch_pid" 2>/dev/null || true
+  fi
+
+  W_SESSION_ID="$session_id"
+  W_PID="$caff_pid"
+  W_WATCH_PID="$watch_pid"
+  W_MODE="cmd"
+  W_TARGET_PID="$$"
+  W_START_EPOCH="$now"
+  W_END_EPOCH="0"
+  W_SECONDS="0"
+  W_LABEL="$label"
+  W_START_BATT="$BATT_PCT"
+  W_START_POWER_SRC="$BATT_SRC"
+  W_MIN_BATTERY="$min_battery"
+  W_RESTORE_POWER="$restore_power"
+  W_PREV_BATT_LPM="$prev_batt_lpm"
+  W_PREV_AC_LPM="$prev_ac_lpm"
+  W_MUTED="$muted_active"
+  W_PREV_MUTED="$prev_muted"
+  W_NOTIFY="$notify_flag"
+  write_state_atomic
+  release_lock
+
+  WRAPPED_SESSION_ID="$session_id"
+  WRAPPED_CMD_NAME="$cmd_name"
+  WRAPPED_NOTIFY_FLAG="$notify_flag"
+
+  echo "☕ Đang giữ thức cho ${label} (caffeinate PID ${caff_pid})"
+  [[ -n "$LPM_STATUS_TEXT" ]] && echo "   Chế độ nguồn   : ${LPM_STATUS_TEXT}"
+  [[ -n "$LPM_NOTICE_TEXT" ]] && echo "${LPM_NOTICE_TEXT}"
+
+  if [[ "$want_off" == "1" ]]; then
+    if [[ "$delay" != "0" ]]; then
+      LC_ALL=C sleep "$delay"
+    fi
+    "$PMSET_BIN" displaysleepnow
+  fi
+
+  local cmd_rc=0
+  set +e
+  "$@"
+  cmd_rc=$?
+  set -e
+
+  local finish_reason="cmd_done"
+  local notify_msg="Lệnh '${WRAPPED_CMD_NAME}' đã hoàn tất thành công."
+  if (( cmd_rc != 0 )); then
+    finish_reason="cmd_failed"
+    notify_msg="Lệnh '${WRAPPED_CMD_NAME}' kết thúc với mã lỗi ${cmd_rc}."
+  fi
+
+  WRAPPED_SESSION_ID=""
+  acquire_lock
+  stop_active_locked 1 "$session_id" "$finish_reason" "1" "1"
+  release_lock
+
+  send_notification "treo — Xong lệnh" "$notify_msg" "$WRAPPED_NOTIFY_FLAG"
+  exit "$cmd_rc"
+}
+
+# ==============================================================================
+# CLI Argument Parser & Entrypoint
+# ==============================================================================
+
 main() {
+  # Internal detached watchdog entrypoint
+  if [[ "${1:-}" == "__watch" ]]; then
+    check_platform
+    run_watchdog "${2:-}"
+    exit 0
+  fi
+
   check_platform
 
   if (( $# == 0 )); then
@@ -820,21 +1684,42 @@ main() {
 
   local action=""
   local duration_arg=""
+  local extend_arg=""
+  local until_arg=""
+  local pid_arg=""
+  local log_arg=""
+  local lowpower_sub=""
+  local lowpower_scope="-a"
+
   local no_off=0
+  local explicit_off=0
   local no_low_power=0
+  local restore_power=0
+  local min_battery=0
+  local want_mute=0
+  local notify_flag=1
   local delay="$DEFAULT_DELAY"
-  local saw_option_only_for_start=0
+  local saw_start_opt=0
+  local has_cmd=0
+  local validated=""
 
   while (( $# > 0 )); do
     case "$1" in
+      --)
+        shift
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" ]] || \
+          die "❌ Không thể kết hợp '-- <lệnh>' với hành động hoặc thời lượng khác."
+        has_cmd=1
+        break
+        ;;
       -h|--help|help)
-        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
           die "❌ Không thể kết hợp '$1' với tham số khác."
         action="help"
         shift
         ;;
       -v|--version)
-        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
           die "❌ Không thể kết hợp '$1' với tham số khác."
         action="version"
         shift
@@ -842,47 +1727,134 @@ main() {
       -n|--no-off)
         [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
         no_off=1
-        saw_option_only_for_start=1
+        saw_start_opt=1
+        shift
+        ;;
+      --off)
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
+        explicit_off=1
+        no_off=0
+        saw_start_opt=1
         shift
         ;;
       -L|--no-low-power)
         [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
         no_low_power=1
-        saw_option_only_for_start=1
+        saw_start_opt=1
         shift
+        ;;
+      -r|--restore-power)
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
+        restore_power=1
+        saw_start_opt=1
+        shift
+        ;;
+      -m|--mute)
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
+        want_mute=1
+        saw_start_opt=1
+        shift
+        ;;
+      --no-notify)
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
+        notify_flag=0
+        saw_start_opt=1
+        shift
+        ;;
+      -b|--min-battery)
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
+        (( $# >= 2 )) || die "❌ Thiếu giá trị % cho '$1'. Ví dụ: treo 6 --min-battery 15"
+        validated="$(validate_min_battery "$2")"
+        [[ "$validated" != "ERR_INVALID" ]] || die "❌ Ngưỡng pin không hợp lệ: '$2' (chấp nhận 1 đến 95%)."
+        min_battery="$validated"
+        saw_start_opt=1
+        shift 2
+        ;;
+      -u|--until)
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" ]] || \
+          die "❌ Tham số xung đột quanh '$1'."
+        (( $# >= 2 )) || die "❌ Thiếu mốc giờ cho '$1'. Ví dụ: treo --until 23:30"
+        until_arg="$2"
+        shift 2
+        ;;
+      -p|--pid)
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" ]] || \
+          die "❌ Tham số xung đột quanh '$1'."
+        (( $# >= 2 )) || die "❌ Thiếu PID cho '$1'. Ví dụ: treo --pid 12345"
+        pid_arg="$2"
+        shift 2
         ;;
       -d|--delay)
         [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
         (( $# >= 2 )) || die "❌ Thiếu giá trị cho '$1'. Ví dụ: treo 3 --delay 2"
-        local validated
         validated="$(validate_delay "$2")"
         [[ "$validated" != "ERR_INVALID" ]] || die "❌ Độ trễ không hợp lệ: '$2' (chấp nhận 0 đến 60 giây)."
         delay="$validated"
-        saw_option_only_for_start=1
+        saw_start_opt=1
         shift 2
         ;;
       status)
-        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
           die "❌ Tham số xung đột quanh 'status'."
         action="status"
         shift
         ;;
       stop|off|cancel|0)
-        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
           die "❌ Tham số xung đột quanh '$1'."
         action="stop"
         shift
         ;;
       setup-lowpower)
-        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
           die "❌ Tham số xung đột quanh 'setup-lowpower'."
         action="setup-lowpower"
         shift
         ;;
       remove-lowpower)
-        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
           die "❌ Tham số xung đột quanh 'remove-lowpower'."
         action="remove-lowpower"
+        shift
+        ;;
+      log)
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
+          die "❌ Tham số xung đột quanh 'log'."
+        action="log"
+        shift
+        if (( $# > 0 )); then
+          log_arg="$1"
+          shift
+        fi
+        (( $# == 0 )) || die "❌ Dư tham số sau 'treo log ${log_arg}'."
+        ;;
+      lowpower)
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" && "$saw_start_opt" == "0" ]] || \
+          die "❌ Tham số xung đột quanh 'lowpower'."
+        action="lowpower"
+        shift
+        while (( $# > 0 )); do
+          case "$1" in
+            on|off|status|1|0)
+              [[ -z "$lowpower_sub" ]] || die "❌ Dư tham số '${1}' cho 'treo lowpower'."
+              lowpower_sub="$1"
+              shift
+              ;;
+            -a|-b|-c)
+              lowpower_scope="$1"
+              shift
+              ;;
+            *)
+              die "❌ Tham số không hợp lệ cho 'treo lowpower': '$1'."
+              ;;
+          esac
+        done
+        ;;
+      +*)
+        [[ -z "$action" && -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" ]] || \
+          die "❌ Tham số xung đột quanh '$1'."
+        extend_arg="${1#+}"
+        [[ -n "$extend_arg" ]] || die "❌ Thiếu thời lượng sau dấu '+'. Ví dụ: treo +1, treo +30m"
         shift
         ;;
       -*)
@@ -890,45 +1862,84 @@ main() {
         ;;
       *)
         [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
-        [[ -z "$duration_arg" ]] || die "❌ Dư tham số: '$1'. Ví dụ đúng: treo 3 hoặc treo 6 --no-off"
-        duration_arg="$1"
+        [[ -z "$duration_arg" && -z "$extend_arg" && -z "$until_arg" && -z "$pid_arg" ]] || \
+          die "❌ Dư tham số: '$1'. Ví dụ đúng: treo 3 hoặc treo 6 --no-off"
+        if [[ "$1" == *:* ]]; then
+          until_arg="$1"
+        else
+          duration_arg="$1"
+        fi
         shift
         ;;
     esac
   done
 
+  if [[ "$has_cmd" == "1" ]]; then
+    run_wrapped_command "$explicit_off" "$delay" "$no_low_power" "$restore_power" "$min_battery" "$want_mute" "$notify_flag" "$@"
+    exit $?
+  fi
+
   case "$action" in
-    help)
-      usage
-      exit 0
-      ;;
-    version)
-      echo "treo ${VERSION}"
-      exit 0
-      ;;
-    status)
-      show_status
-      exit 0
-      ;;
-    stop)
+    help) usage; exit 0 ;;
+    version) echo "treo ${VERSION}"; exit 0 ;;
+    status) show_status; exit 0 ;;
+    stop) stop_active 0; exit 0 ;;
+    setup-lowpower) setup_lowpower_sudoers; exit 0 ;;
+    remove-lowpower) remove_lowpower_sudoers; exit 0 ;;
+    log) show_history_log "${log_arg:-10}"; exit 0 ;;
+    lowpower) cmd_lowpower "${lowpower_sub:-status}" "$lowpower_scope"; exit 0 ;;
+  esac
+
+  if [[ -n "$extend_arg" ]]; then
+    extend_active_session "$extend_arg" "$no_off" "$delay" "$no_low_power" "$restore_power" "$min_battery" "$want_mute" "$notify_flag"
+    exit 0
+  fi
+
+  if [[ -n "$pid_arg" ]]; then
+    start_background_session "pid" "0" "PID ${pid_arg}" "$pid_arg" \
+      "$no_off" "$delay" "$no_low_power" "$restore_power" "$min_battery" "$want_mute" "$notify_flag" "0"
+    exit 0
+  fi
+
+  if [[ -n "$until_arg" ]]; then
+    local parsed_until secs clock_str lbl
+    parsed_until="$(parse_until_clock "$until_arg")"
+    [[ "$parsed_until" != "ERR_INVALID" ]] || \
+      die "❌ Mốc giờ không hợp lệ: '${until_arg}'. Ví dụ đúng: treo 23:30 hoặc treo --until 07:00"
+    secs="${parsed_until%%|*}"
+    clock_str="${parsed_until#*|}"
+    lbl="đến ${clock_str} ($(format_duration "$secs"))"
+    start_background_session "timer" "$secs" "$lbl" "" \
+      "$no_off" "$delay" "$no_low_power" "$restore_power" "$min_battery" "$want_mute" "$notify_flag" "0"
+    exit 0
+  fi
+
+  if [[ -z "$duration_arg" ]]; then
+    die "❌ Thiếu thời lượng treo. Ví dụ: treo 3, treo 23:30, hoặc treo --help"
+  fi
+
+  local parsed_secs
+  parsed_secs="$(parse_duration_to_seconds "$duration_arg")"
+  case "$parsed_secs" in
+    ERR_ZERO)
       stop_active 0
       exit 0
       ;;
-    setup-lowpower)
-      setup_lowpower_sudoers
-      exit 0
+    ERR_TOO_SMALL)
+      die "❌ Thời lượng '${duration_arg}' quá ngắn (tối thiểu 1 giây)."
       ;;
-    remove-lowpower)
-      remove_lowpower_sudoers
-      exit 0
+    ERR_TOO_LARGE)
+      die "❌ Thời lượng '${duration_arg}' quá lớn (tối đa 720 giờ / 30 ngày)."
+      ;;
+    ERR_INVALID)
+      die "❌ Thời lượng không hợp lệ: '${duration_arg}'. Ví dụ đúng: treo 3, treo 6, treo 0.5, treo 1h30m, treo 23:30"
       ;;
   esac
 
-  if [[ -z "$duration_arg" ]]; then
-    die "❌ Thiếu thời lượng treo. Ví dụ: treo 3 hoặc treo 6 (xem 'treo --help')."
-  fi
-
-  start_treo "$duration_arg" "$no_off" "$delay" "$no_low_power"
+  local duration_label
+  duration_label="$(format_duration "$parsed_secs")"
+  start_background_session "timer" "$parsed_secs" "$duration_label" "" \
+    "$no_off" "$delay" "$no_low_power" "$restore_power" "$min_battery" "$want_mute" "$notify_flag" "0"
 }
 
 main "$@"
