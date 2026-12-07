@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Bash 3.2 syntax
+        run: |
+          /bin/bash -n bin/treo install.sh uninstall.sh tests/test_treo.sh \
+            integrations/raycast/*.sh integrations/swiftbar/*.sh
+
+      - name: Run ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck -s bash bin/treo install.sh uninstall.sh tests/test_treo.sh \
+            integrations/raycast/*.sh integrations/swiftbar/*.sh
+
+      - name: Run automated test suite
+        env:
+          TREO_NO_NOTIFY: "1"
+        run: ./tests/test_treo.sh
