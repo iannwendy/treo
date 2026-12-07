@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 DEFAULT_DELAY="1.5"
 MAX_SECONDS=2592000 # 720 hours (30 days)
 
@@ -14,6 +14,8 @@ LOCK_DIR="${STATE_DIR}/lock.d"
 
 CAFFEINATE_BIN="${TREO_CAFFEINATE_BIN:-/usr/bin/caffeinate}"
 PMSET_BIN="${TREO_PMSET_BIN:-/usr/bin/pmset}"
+SUDO_BIN="${TREO_SUDO_BIN:-/usr/bin/sudo}"
+SUDOERS_FILE="${TREO_SUDOERS_FILE:-/etc/sudoers.d/treo-lowpower}"
 SKIP_OS_CHECK="${TREO_SKIP_OS_CHECK:-0}"
 
 LOCK_HELD=0
@@ -23,12 +25,14 @@ COUNTDOWN_SLEEP_PID=""
 
 usage() {
   cat <<EOF
-treo v${VERSION} — Giữ macOS thức (CPU + mạng) trong khi tắt màn hình & đèn bàn phím
+treo v${VERSION} — Giữ macOS thức (CPU + mạng), tự bật Low Power Mode & tắt màn hình
 
 Cách dùng:
-  treo <thời_lượng> [tùy_chọn]   Giữ máy thức rồi tự tắt màn hình sau ${DEFAULT_DELAY}s
-  treo [status]                  Xem trạng thái phiên treo hiện tại
-  treo stop | off | cancel | 0   Dừng treo sớm, trả máy về chế độ tự ngủ bình thường
+  treo <thời_lượng> [tùy_chọn]   Bật Low Power Mode, giữ máy thức rồi tắt màn hình sau ${DEFAULT_DELAY}s
+  treo [status]                  Xem trạng thái phiên treo, pin & chế độ nguồn hiện tại
+  treo stop | off | cancel | 0   Dừng treo sớm (giữ nguyên Low Power Mode hiện tại)
+  treo setup-lowpower            Cài rule /etc/sudoers.d (1 lần) để bật Low Power không cần Touch ID
+  treo remove-lowpower           Gỡ rule /etc/sudoers.d/treo-lowpower
   treo -v | --version            Xem phiên bản
   treo -h | --help               Hiển thị hướng dẫn này
 
@@ -38,17 +42,20 @@ Cách dùng:
 
 Tùy chọn:
   -n, --no-off                   Giữ máy thức nhưng KHÔNG tự tắt màn hình ngay
+  -L, --no-low-power             KHÔNG tự chuyển sang Low Power Mode cho phiên này
   -d, --delay <giây>             Độ trễ trước khi tắt màn hình (mặc định: ${DEFAULT_DELAY}s)
 
 Ví dụ:
-  treo 3                         Treo 3 tiếng rồi tắt màn hình
-  treo 6 -n                      Treo 6 tiếng, giữ màn hình sáng (tự ấn Touch ID khi muốn tắt)
+  treo 3                         Bật Low Power + treo 3 tiếng rồi tắt màn hình
+  treo 6 -n                      Bật Low Power + treo 6 tiếng, giữ màn hình sáng
+  treo 2 --no-low-power          Treo 2 tiếng ở chế độ hiệu năng hiện tại (không bật Low Power)
   treo 1h30m                     Treo 1 tiếng 30 phút rồi tắt màn hình
-  treo status                    Kiểm tra thời gian còn lại & pin
+  treo status                    Kiểm tra thời gian còn lại, pin & chế độ nguồn
   treo stop                      Hủy treo sớm
 
 Lưu ý:
   • Dùng 'caffeinate -i' (chỉ chặn Idle Sleep), cho phép tắt hoàn toàn màn hình & đèn bàn phím.
+  • Mặc định tự bật Low Power Mode (pmset -a lowpowermode 1) và giữ nguyên sau khi kết thúc.
   • Giữ nắp máy mở (gập nắp khi dùng pin vẫn ép Clamshell Sleep).
   • Nhấn Ctrl+C trong lúc đếm ngược tắt màn hình sẽ hủy sạch phiên vừa tạo.
 EOF
@@ -419,6 +426,190 @@ read_battery_info() {
   fi
 }
 
+# Read Low Power / Power Mode across Battery & AC profiles and current active profile.
+PM_BATT_MODE=""
+PM_AC_MODE=""
+PM_LIVE_MODE=""
+PM_SUPPORTED=0
+
+read_power_mode_info() {
+  PM_BATT_MODE=""
+  PM_AC_MODE=""
+  PM_LIVE_MODE=""
+  PM_SUPPORTED=0
+
+  local custom_out live_out cap_out parsed_vals
+  custom_out="$("$PMSET_BIN" -g custom 2>/dev/null || true)"
+  live_out="$("$PMSET_BIN" -g 2>/dev/null || true)"
+  cap_out="$("$PMSET_BIN" -g cap 2>/dev/null || true)"
+
+  parsed_vals="$(printf '%s\n' "$custom_out" | awk '
+    /^Battery Power:/ { sec = "batt"; next }
+    /^AC Power:/      { sec = "ac"; next }
+    /^[[:space:]]+(powermode|lowpowermode)[[:space:]]+[0-9]+/ {
+      val = $2;
+      if (sec == "batt") batt = val;
+      else if (sec == "ac") ac = val;
+    }
+    END { printf "%s|%s\n", batt, ac }
+  ')"
+
+  PM_BATT_MODE="${parsed_vals%%|*}"
+  PM_AC_MODE="${parsed_vals#*|}"
+
+  PM_LIVE_MODE="$(printf '%s\n' "$live_out" | awk '
+    /^[[:space:]]+(powermode|lowpowermode)[[:space:]]+[0-9]+/ {
+      print $2;
+      exit;
+    }
+  ')"
+
+  if [[ -n "$PM_BATT_MODE" || -n "$PM_AC_MODE" || -n "$PM_LIVE_MODE" ]] || \
+     printf '%s\n' "$cap_out" | grep -q 'lowpowermode'; then
+    PM_SUPPORTED=1
+  fi
+}
+
+format_power_mode_label() {
+  local val="${1:-}"
+  case "$val" in
+    1) echo "Low Power Mode (Tiết kiệm pin)" ;;
+    0) echo "Automatic (Bình thường)" ;;
+    2) echo "High Power Mode (Hiệu năng cao)" ;;
+    *) echo "Không xác định" ;;
+  esac
+}
+
+LPM_STATUS_TEXT=""
+LPM_NOTICE_TEXT=""
+
+enable_low_power_mode() {
+  LPM_STATUS_TEXT=""
+  LPM_NOTICE_TEXT=""
+
+  read_power_mode_info
+
+  if [[ "$PM_SUPPORTED" != "1" ]]; then
+    LPM_STATUS_TEXT="Không hỗ trợ trên máy này"
+    return 0
+  fi
+
+  # Check if all present profiles (Battery & AC, or live mode) are already in Low Power Mode (1)
+  local already_on=0
+  if [[ -n "$PM_BATT_MODE" && -n "$PM_AC_MODE" ]]; then
+    [[ "$PM_BATT_MODE" == "1" && "$PM_AC_MODE" == "1" ]] && already_on=1
+  elif [[ -n "$PM_BATT_MODE" ]]; then
+    [[ "$PM_BATT_MODE" == "1" ]] && already_on=1
+  elif [[ -n "$PM_AC_MODE" ]]; then
+    [[ "$PM_AC_MODE" == "1" ]] && already_on=1
+  elif [[ "$PM_LIVE_MODE" == "1" ]]; then
+    already_on=1
+  fi
+
+  if [[ "$already_on" == "1" ]]; then
+    LPM_STATUS_TEXT="Low Power Mode (đã bật sẵn)"
+    return 0
+  fi
+
+  local enabled=0
+  if [[ "$CURRENT_UID" == "0" ]]; then
+    if "$PMSET_BIN" -a lowpowermode 1 >/dev/null 2>&1; then
+      enabled=1
+    fi
+  else
+    # 1. Fast path: passwordless sudoers drop-in (/etc/sudoers.d/treo-lowpower)
+    if [[ -x "$SUDO_BIN" ]] && "$SUDO_BIN" -n "$PMSET_BIN" -a lowpowermode 1 >/dev/null 2>&1; then
+      enabled=1
+    elif [[ -x "$SUDO_BIN" && -t 0 ]]; then
+      # 2. Interactive fallback: Touch ID / password prompt
+      echo "🔐 Cần quyền quản trị để chuyển sang Low Power Mode..."
+      if "$SUDO_BIN" "$PMSET_BIN" -a lowpowermode 1; then
+        enabled=1
+        if [[ ! -f "$SUDOERS_FILE" ]]; then
+          LPM_NOTICE_TEXT="💡 Muốn bỏ qua bước xác nhận Touch ID cho các lần sau, chạy 1 lần: treo setup-lowpower"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ "$enabled" == "1" ]]; then
+    LPM_STATUS_TEXT="Low Power Mode (đã tự động bật cho cả Pin & Sạc)"
+  else
+    read_power_mode_info
+    LPM_STATUS_TEXT="$(format_power_mode_label "$PM_LIVE_MODE") (⚠️ chưa bật được Low Power)"
+    LPM_NOTICE_TEXT="⚠️  Không thể tự bật Low Power Mode do thiếu quyền sudo không mật khẩu. Chạy 1 lần: treo setup-lowpower"
+  fi
+}
+
+setup_lowpower_sudoers() {
+  local target_user
+  target_user="$(id -un)"
+  if ! [[ "$target_user" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    die "❌ Tên người dùng không hợp lệ: '${target_user}'."
+  fi
+
+  [[ -x "$SUDO_BIN" ]] || die "❌ Không tìm thấy sudo tại '${SUDO_BIN}'."
+
+  local tmp_helper
+  tmp_helper="$(mktemp "${TMPDIR:-/tmp}/treo-setup-lpm.XXXXXX")"
+  chmod 700 "$tmp_helper"
+
+  cat > "$tmp_helper" <<EOF
+#!/bin/bash
+set -euo pipefail
+TARGET_USER="${target_user}"
+PMSET_PATH="${PMSET_BIN}"
+SUDOERS_PATH="${SUDOERS_FILE}"
+SUDOERS_DIR="\$(dirname "\${SUDOERS_PATH}")"
+
+TMP_RULE="\$(mktemp "\${TMPDIR:-/tmp}/treo-sudoers.XXXXXX")"
+cleanup() { rm -f "\${TMP_RULE}"; }
+trap cleanup EXIT
+
+cat > "\${TMP_RULE}" <<RULE
+# Managed by treo (https://github.com/iannwendy/treo)
+# Scoped least-privilege rule: allows toggling macOS Low Power Mode via pmset only.
+\${TARGET_USER} ALL=(root) NOPASSWD: \${PMSET_PATH} -a lowpowermode 1, \${PMSET_PATH} -a lowpowermode 0, \${PMSET_PATH} -b lowpowermode 1, \${PMSET_PATH} -b lowpowermode 0, \${PMSET_PATH} -c lowpowermode 1, \${PMSET_PATH} -c lowpowermode 0
+RULE
+
+/usr/sbin/visudo -cf "\${TMP_RULE}" >/dev/null
+mkdir -p "\${SUDOERS_DIR}"
+install -o root -g wheel -m 0440 "\${TMP_RULE}" "\${SUDOERS_PATH}"
+EOF
+
+  echo "🔐 Cài rule sudoers giới hạn chỉ cho lệnh 'pmset lowpowermode' tại ${SUDOERS_FILE}..."
+  local rc=0
+  if [[ "$CURRENT_UID" == "0" ]]; then
+    /bin/bash "$tmp_helper" || rc=$?
+  else
+    "$SUDO_BIN" /bin/bash "$tmp_helper" || rc=$?
+  fi
+  rm -f "$tmp_helper"
+
+  if (( rc != 0 )); then
+    die "❌ Cài đặt rule sudoers thất bại (mã lỗi ${rc})."
+  fi
+
+  echo "✅ Đã cài xong ${SUDOERS_FILE} (đã kiểm tra cú pháp bằng visudo)."
+  echo "   Từ giờ gõ 'treo 3' sẽ tự chuyển sang Low Power Mode mà không cần chạm Touch ID."
+  echo "   Muốn gỡ bất cứ lúc nào: treo remove-lowpower"
+}
+
+remove_lowpower_sudoers() {
+  if [[ ! -e "$SUDOERS_FILE" ]]; then
+    echo "ℹ️  Không tìm thấy ${SUDOERS_FILE}."
+    return 0
+  fi
+
+  echo "🔐 Đang gỡ ${SUDOERS_FILE}..."
+  if [[ "$CURRENT_UID" == "0" ]]; then
+    rm -f "$SUDOERS_FILE"
+  else
+    "$SUDO_BIN" rm -f "$SUDOERS_FILE"
+  fi
+  echo "🗑️  Đã gỡ ${SUDOERS_FILE}."
+}
+
 warn_if_low_battery() {
   local seconds="$1"
   if [[ "$BATT_IS_BATTERY" == "1" && "$BATT_PCT" =~ ^[0-9]+$ ]]; then
@@ -472,6 +663,12 @@ warn_if_display_assertion() {
 
 show_status() {
   read_battery_info
+  read_power_mode_info
+
+  local pm_line=""
+  if [[ "$PM_SUPPORTED" == "1" ]]; then
+    pm_line="$(format_power_mode_label "$PM_LIVE_MODE")"
+  fi
 
   if load_state && is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS"; then
     local now rem end_str rem_text
@@ -487,6 +684,7 @@ show_status() {
     echo "   Thời lượng đặt : ${STATE_LABEL:-$(format_duration "${STATE_SECONDS:-0}")}"
     echo "   Còn lại        : ${rem_text}"
     echo "   Nguồn điện     : ${BATT_TEXT}"
+    [[ -n "$pm_line" ]] && echo "   Chế độ nguồn   : ${pm_line}"
     warn_if_display_assertion
   else
     # Clean stale state file if present
@@ -499,6 +697,7 @@ show_status() {
     fi
     echo "💤 Không có phiên treo nào đang chạy."
     echo "   Nguồn điện     : ${BATT_TEXT}"
+    [[ -n "$pm_line" ]] && echo "   Chế độ nguồn   : ${pm_line}"
     echo "   Dùng 'treo 3' (3 giờ) hoặc 'treo 6' (6 giờ) để bắt đầu."
   fi
 }
@@ -507,6 +706,7 @@ start_treo() {
   local raw_duration="$1"
   local no_off="$2"
   local delay="$3"
+  local no_low_power="$4"
 
   local parsed
   parsed="$(parse_duration_to_seconds "$raw_duration")"
@@ -529,6 +729,15 @@ start_treo() {
   local seconds="$parsed"
   local label
   label="$(format_duration "$seconds")"
+
+  # Enable Low Power Mode before spawning caffeinate (so interactive sudo cancellation won't leak caffeinate)
+  if [[ "$no_low_power" == "0" ]]; then
+    enable_low_power_mode
+  else
+    read_power_mode_info
+    LPM_STATUS_TEXT="$(format_power_mode_label "$PM_LIVE_MODE") (giữ nguyên do --no-low-power)"
+    LPM_NOTICE_TEXT=""
+  fi
 
   acquire_lock
 
@@ -560,7 +769,9 @@ start_treo() {
   echo "☕ Đã bật treo máy ${label} — tự tắt lúc ${end_str}"
   echo "   PID            : ${pid} (chạy nền, đóng Terminal vẫn giữ thức)"
   echo "   Nguồn điện     : ${BATT_TEXT}"
+  [[ -n "$LPM_STATUS_TEXT" ]] && echo "   Chế độ nguồn   : ${LPM_STATUS_TEXT}"
   echo "   Lưu ý          : Giữ nắp máy mở. Hủy sớm: treo stop | Trạng thái: treo status"
+  [[ -n "$LPM_NOTICE_TEXT" ]] && echo "${LPM_NOTICE_TEXT}"
   warn_if_low_battery "$seconds"
   warn_if_display_assertion
 
@@ -610,6 +821,7 @@ main() {
   local action=""
   local duration_arg=""
   local no_off=0
+  local no_low_power=0
   local delay="$DEFAULT_DELAY"
   local saw_option_only_for_start=0
 
@@ -628,15 +840,19 @@ main() {
         shift
         ;;
       -n|--no-off)
-        [[ "$action" != "help" && "$action" != "version" ]] || \
-          die "❌ Không thể kết hợp '${action}' với '$1'."
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
         no_off=1
         saw_option_only_for_start=1
         shift
         ;;
+      -L|--no-low-power)
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
+        no_low_power=1
+        saw_option_only_for_start=1
+        shift
+        ;;
       -d|--delay)
-        [[ "$action" != "help" && "$action" != "version" ]] || \
-          die "❌ Không thể kết hợp '${action}' với '$1'."
+        [[ -z "$action" ]] || die "❌ Không thể kết hợp '${action}' với '$1'."
         (( $# >= 2 )) || die "❌ Thiếu giá trị cho '$1'. Ví dụ: treo 3 --delay 2"
         local validated
         validated="$(validate_delay "$2")"
@@ -646,13 +862,27 @@ main() {
         shift 2
         ;;
       status)
-        [[ -z "$action" && -z "$duration_arg" ]] || die "❌ Tham số xung đột quanh 'status'."
+        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+          die "❌ Tham số xung đột quanh 'status'."
         action="status"
         shift
         ;;
       stop|off|cancel|0)
-        [[ -z "$action" && -z "$duration_arg" ]] || die "❌ Tham số xung đột quanh '$1'."
+        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+          die "❌ Tham số xung đột quanh '$1'."
         action="stop"
+        shift
+        ;;
+      setup-lowpower)
+        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+          die "❌ Tham số xung đột quanh 'setup-lowpower'."
+        action="setup-lowpower"
+        shift
+        ;;
+      remove-lowpower)
+        [[ -z "$action" && -z "$duration_arg" && "$saw_option_only_for_start" == "0" ]] || \
+          die "❌ Tham số xung đột quanh 'remove-lowpower'."
+        action="remove-lowpower"
         shift
         ;;
       -*)
@@ -667,33 +897,38 @@ main() {
     esac
   done
 
-  if [[ "$action" == "help" ]]; then
-    usage
-    exit 0
-  fi
-
-  if [[ "$action" == "version" ]]; then
-    echo "treo ${VERSION}"
-    exit 0
-  fi
-
-  if [[ "$action" == "status" ]]; then
-    [[ "$saw_option_only_for_start" == "0" ]] || die "❌ Không dùng --no-off / --delay với 'treo status'."
-    show_status
-    exit 0
-  fi
-
-  if [[ "$action" == "stop" ]]; then
-    [[ "$saw_option_only_for_start" == "0" ]] || die "❌ Không dùng --no-off / --delay với 'treo stop'."
-    stop_active 0
-    exit 0
-  fi
+  case "$action" in
+    help)
+      usage
+      exit 0
+      ;;
+    version)
+      echo "treo ${VERSION}"
+      exit 0
+      ;;
+    status)
+      show_status
+      exit 0
+      ;;
+    stop)
+      stop_active 0
+      exit 0
+      ;;
+    setup-lowpower)
+      setup_lowpower_sudoers
+      exit 0
+      ;;
+    remove-lowpower)
+      remove_lowpower_sudoers
+      exit 0
+      ;;
+  esac
 
   if [[ -z "$duration_arg" ]]; then
     die "❌ Thiếu thời lượng treo. Ví dụ: treo 3 hoặc treo 6 (xem 'treo --help')."
   fi
 
-  start_treo "$duration_arg" "$no_off" "$delay"
+  start_treo "$duration_arg" "$no_off" "$delay" "$no_low_power"
 }
 
 main "$@"

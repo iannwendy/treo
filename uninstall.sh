@@ -3,6 +3,7 @@ set -euo pipefail
 
 INSTALL_DIR="${HOME}/.local/bin"
 STATE_DIR="${TREO_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/treo}"
+SUDOERS_FILE="${TREO_SUDOERS_FILE:-/etc/sudoers.d/treo-lowpower}"
 
 while (( $# > 0 )); do
   case "$1" in
@@ -38,4 +39,9 @@ fi
 if [[ -d "$STATE_DIR" ]]; then
   rm -rf "$STATE_DIR"
   echo "🧹 Đã dọn thư mục trạng thái: ${STATE_DIR}"
+fi
+
+if [[ -e "$SUDOERS_FILE" ]]; then
+  echo "ℹ️  Vẫn còn rule sudoers tại ${SUDOERS_FILE}. Nếu muốn gỡ luôn, chạy:"
+  echo "   sudo rm -f ${SUDOERS_FILE}"
 fi
