@@ -1,0 +1,88 @@
+#compdef treo
+
+_treo() {
+  local -a subcommands
+  subcommands=(
+    'status:Xem trạng thái phiên treo, pin & chế độ nguồn hiện tại'
+    'stop:Dừng treo sớm'
+    'off:Dừng treo sớm'
+    'cancel:Dừng treo sớm'
+    'log:Xem lịch sử phiên treo & thống kê hao pin'
+    'lowpower:Bật/tắt/xem nhanh Low Power Mode (on|off|status)'
+    'setup-lowpower:Cài rule /etc/sudoers.d (1 lần) cho Low Power không cần Touch ID'
+    'remove-lowpower:Gỡ rule /etc/sudoers.d/treo-lowpower'
+    'help:Hiển thị hướng dẫn sử dụng'
+  )
+
+  local -a presets
+  presets=(
+    '1:Treo 1 giờ'
+    '3:Treo 3 giờ'
+    '6:Treo 6 giờ'
+    '0.5:Treo 30 phút'
+    '1h30m:Treo 1 giờ 30 phút'
+    '+1:Gia hạn thêm 1 giờ'
+    '+30m:Gia hạn thêm 30 phút'
+    '23:30:Treo tới 23:30'
+    '07:00:Treo tới 07:00 sáng'
+  )
+
+  if (( CURRENT == 2 )); then
+    _alternative \
+      'subcommands:lệnh phụ:((subcommands))' \
+      'presets:thời lượng gợi ý:((presets))'
+  fi
+
+  case "${words[2]}" in
+    lowpower)
+      if (( CURRENT == 3 )); then
+        local -a lp_cmds
+        lp_cmds=(
+          'status:Xem chế độ nguồn hiện tại'
+          'on:Bật Low Power Mode'
+          'off:Tắt Low Power Mode (Automatic)'
+        )
+        _describe -t lp-cmds 'chế độ' lp_cmds
+      elif (( CURRENT == 4 )); then
+        local -a scopes
+        scopes=(
+          '-a:Áp dụng cho cả Pin và Sạc'
+          '-b:Chỉ áp dụng cho Pin (Battery)'
+          '-c:Chỉ áp dụng cho Sạc (AC)'
+        )
+        _describe -t scopes 'phạm vi' scopes
+      fi
+      return
+      ;;
+    log)
+      if (( CURRENT == 3 )); then
+        local -a log_opts
+        log_opts=(
+          '10:10 phiên gần nhất'
+          '20:20 phiên gần nhất'
+          '50:50 phiên gần nhất'
+          'clear:Xóa toàn bộ lịch sử'
+        )
+        _describe -t log-opts 'tùy chọn log' log_opts
+      fi
+      return
+      ;;
+  esac
+
+  _arguments -s \
+    '(-n --no-off)'{-n,--no-off}'[Giữ máy thức nhưng không tắt màn hình ngay]' \
+    '--off[Tắt màn hình sau độ trễ (hữu ích với treo -- <lệnh>)]' \
+    '(-L --no-low-power)'{-L,--no-low-power}'[Không tự chuyển sang Low Power Mode]' \
+    '(-r --restore-power)'{-r,--restore-power}'[Tự khôi phục chế độ nguồn trước đó khi kết thúc]' \
+    '(-m --mute)'{-m,--mute}'[Tắt tiếng loa khi treo và tự khôi phục khi xong]' \
+    '--no-notify[Không gửi macOS Notification khi kết thúc]' \
+    '(-b --min-battery)'{-b,--min-battery}'[Tự dừng treo nếu pin <= %]:phần trăm:(10 15 20 25 30)' \
+    '(-u --until)'{-u,--until}'[Treo đến mốc giờ HH:MM]:giờ:(23:00 23:30 06:00 07:00 08:00)' \
+    '(-p --pid)'{-p,--pid}'[Treo bám theo PID]:pid:_pids' \
+    '(-d --delay)'{-d,--delay}'[Độ trễ trước khi tắt màn hình (giây)]:giây:(0 1 1.5 2 3 5)' \
+    '(-v --version)'{-v,--version}'[Hiển thị phiên bản]' \
+    '(-h --help)'{-h,--help}'[Hiển thị hướng dẫn]' \
+    '*:lệnh sau --:_command_names'
+}
+
+_treo "$@"
