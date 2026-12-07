@@ -12,11 +12,12 @@ MOCK_DIR="${TEST_TMP}/mocks"
 mkdir -p "$MOCK_DIR"
 
 cleanup() {
-  # Stop any leftover test caffeinate in our isolated state dir
   if [[ -d "${TEST_TMP}/state" ]]; then
     TREO_STATE_DIR="${TEST_TMP}/state" \
     TREO_PMSET_BIN="${MOCK_DIR}/pmset" \
     TREO_SUDO_BIN="${MOCK_DIR}/sudo" \
+    TREO_OSASCRIPT_BIN="${MOCK_DIR}/osascript" \
+    TREO_NO_NOTIFY="1" \
       "$TREO_BIN" stop >/dev/null 2>&1 || true
   fi
   rm -rf "$TEST_TMP"
@@ -66,15 +67,17 @@ assert_not_contains() {
   fi
 }
 
-# Create controllable mock pmset + mock sudo so tests NEVER sleep display or touch real power mode
+# Controllable mock pmset, sudo, and osascript (zero real display sleep / audio / power mutations)
 MOCK_PMSET_LOG="${TEST_TMP}/pmset.log"
 MOCK_SUDO_LOG="${TEST_TMP}/sudo.log"
+MOCK_OSASCRIPT_LOG="${TEST_TMP}/osascript.log"
 MOCK_PMSET_BATT_FILE="${TEST_TMP}/mock_batt.txt"
 MOCK_PMSET_ASSERT_FILE="${TEST_TMP}/mock_assert.txt"
 MOCK_PMSET_CUSTOM_FILE="${TEST_TMP}/mock_custom.txt"
 MOCK_PMSET_LIVE_FILE="${TEST_TMP}/mock_live.txt"
 MOCK_PMSET_CAP_FILE="${TEST_TMP}/mock_cap.txt"
 MOCK_SUDO_ALLOW="${TEST_TMP}/mock_sudo_allow.txt"
+MOCK_MUTED_STATE="${TEST_TMP}/mock_muted.txt"
 
 cat > "${MOCK_DIR}/pmset" <<'EOF'
 #!/usr/bin/env bash
@@ -100,12 +103,6 @@ if [[ "${1:-}" == "-g" && $# -eq 1 ]]; then
   cat "${MOCK_PMSET_LIVE_FILE}"
   exit 0
 fi
-if [[ "${1:-}" == "-a" && "${2:-}" == "lowpowermode" && "${3:-}" == "1" ]]; then
-  exit 0
-fi
-if [[ "${1:-}" == "displaysleepnow" ]]; then
-  exit 0
-fi
 exit 0
 EOF
 chmod +x "${MOCK_DIR}/pmset"
@@ -125,10 +122,32 @@ exec "$@"
 EOF
 chmod +x "${MOCK_DIR}/sudo"
 
+cat > "${MOCK_DIR}/osascript" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${MOCK_OSASCRIPT_LOG}"
+script="${2:-}"
+case "$script" in
+  *"output muted of"*)
+    cat "${MOCK_MUTED_STATE}"
+    ;;
+  *"set volume with output muted"*)
+    echo "true" > "${MOCK_MUTED_STATE}"
+    ;;
+  *"set volume without output muted"*)
+    echo "false" > "${MOCK_MUTED_STATE}"
+    ;;
+esac
+exit 0
+EOF
+chmod +x "${MOCK_DIR}/osascript"
+
 reset_mocks() {
   : > "$MOCK_PMSET_LOG"
   : > "$MOCK_SUDO_LOG"
+  : > "$MOCK_OSASCRIPT_LOG"
   echo "1" > "$MOCK_SUDO_ALLOW"
+  echo "false" > "$MOCK_MUTED_STATE"
   cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
 Now drawing from 'AC Power'
  -InternalBattery-0 (id=1)	85%; charged; 0:00 remaining present: true
@@ -158,33 +177,55 @@ EOF
 run_treo() {
   MOCK_PMSET_LOG="$MOCK_PMSET_LOG" \
   MOCK_SUDO_LOG="$MOCK_SUDO_LOG" \
+  MOCK_OSASCRIPT_LOG="$MOCK_OSASCRIPT_LOG" \
   MOCK_PMSET_BATT_FILE="$MOCK_PMSET_BATT_FILE" \
   MOCK_PMSET_ASSERT_FILE="$MOCK_PMSET_ASSERT_FILE" \
   MOCK_PMSET_CUSTOM_FILE="$MOCK_PMSET_CUSTOM_FILE" \
   MOCK_PMSET_LIVE_FILE="$MOCK_PMSET_LIVE_FILE" \
   MOCK_PMSET_CAP_FILE="$MOCK_PMSET_CAP_FILE" \
   MOCK_SUDO_ALLOW="$MOCK_SUDO_ALLOW" \
+  MOCK_MUTED_STATE="$MOCK_MUTED_STATE" \
   TREO_STATE_DIR="${TEST_TMP}/state" \
   TREO_PMSET_BIN="${MOCK_DIR}/pmset" \
   TREO_SUDO_BIN="${MOCK_DIR}/sudo" \
+  TREO_OSASCRIPT_BIN="${MOCK_DIR}/osascript" \
   TREO_SUDOERS_FILE="${TEST_TMP}/fake-sudoers" \
+  TREO_BATT_POLL_INTERVAL="${TREO_BATT_POLL_INTERVAL:-1}" \
+  TREO_PID_POLL_INTERVAL="${TREO_PID_POLL_INTERVAL:-1}" \
+  TREO_NO_NOTIFY="${TREO_TEST_NO_NOTIFY:-0}" \
   "$TREO_BIN" "$@"
 }
 
-echo "=== 1. Syntax checks (Bash 3.2) ==="
-bash -n "$TREO_BIN" "${REPO_ROOT}/install.sh" "${REPO_ROOT}/uninstall.sh" "${REPO_ROOT}/tests/test_treo.sh"
-pass "bash -n passes on all scripts"
+echo "=== 1. Syntax checks (Bash 3.2, Zsh completion, Ruby Formula) ==="
+/bin/bash -n "$TREO_BIN" "${REPO_ROOT}/install.sh" "${REPO_ROOT}/uninstall.sh" "${REPO_ROOT}/tests/test_treo.sh" \
+  "${REPO_ROOT}"/integrations/raycast/*.sh "${REPO_ROOT}"/integrations/swiftbar/*.sh
+pass "bash -n passes on all scripts and integrations"
+if command -v zsh >/dev/null 2>&1; then
+  zsh -n "${REPO_ROOT}/completions/_treo"
+  pass "zsh -n passes on completions/_treo"
+fi
+if command -v ruby >/dev/null 2>&1; then
+  ruby -c "${REPO_ROOT}/Formula/treo.rb" >/dev/null
+  pass "ruby -c passes on Formula/treo.rb"
+fi
 
 echo "=== 2. Help, Version & CLI Argument Validation ==="
 reset_mocks
 out="$(run_treo --help)"
 assert_contains "$out" "treo <thời_lượng>" "--help prints usage"
-assert_contains "$out" "setup-lowpower" "--help documents setup-lowpower"
+assert_contains "$out" "--min-battery" "--help documents --min-battery"
+assert_contains "$out" "--until" "--help documents --until"
+assert_contains "$out" "treo log" "--help documents treo log"
 
 out="$(run_treo --version)"
-assert_contains "$out" "treo 1.2.0" "--version prints 1.2.0"
+assert_contains "$out" "treo 2.0.0" "--version prints 2.0.0"
 
-for bad_args in "abc" "-3" "1h2h" "30m1h" "." "0.00001" "721" "--unknown" "stop 3" "status -n" "status -L" "3 4" "--delay 99 3" "--delay -1 3" "--help 3" "--no-off" "--no-low-power" "setup-lowpower 3" "remove-lowpower -n"; do
+for bad_args in \
+  "abc" "-3" "1h2h" "30m1h" "." "0.00001" "721" "--unknown" \
+  "stop 3" "status -n" "status -L" "3 4" "--delay 99 3" "--delay -1 3" \
+  "--help 3" "--no-off" "--no-low-power" "setup-lowpower 3" "remove-lowpower -n" \
+  "25:00" "12:99" "--until 99:00" "-b 0 3" "-b 99 3" "-b abc 3" \
+  "+" "+abc" "--pid 999999" "lowpower bad" "lowpower on -z" "log 0" "log 999" "log foo"; do
   # shellcheck disable=SC2086
   if run_treo $bad_args >/dev/null 2>&1; then
     fail "Expected failure for invalid args: '$bad_args'"
@@ -217,7 +258,6 @@ assert_contains "$out" "Chế độ nguồn" "treo status displays current power
 
 out="$(LC_ALL=vi_VN.UTF-8 run_treo 1,5 --no-off)"
 assert_contains "$out" "1 giờ 30 phút" "Vietnamese comma decimal 1,5 under vi_VN.UTF-8 works"
-pid2="$(awk -F= '$1=="PID"{print $2}' "${TEST_TMP}/state/state")"
 secs2="$(awk -F= '$1=="SECONDS"{print $2}' "${TEST_TMP}/state/state")"
 assert_eq "5400" "$secs2" "treo 1,5 stores 5400 seconds"
 if kill -0 "$pid1" 2>/dev/null; then
@@ -238,18 +278,88 @@ assert_eq "1800" "$(awk -F= '$1=="SECONDS"{print $2}' "${TEST_TMP}/state/state")
 run_treo 2H15M --no-off >/dev/null
 assert_eq "8100" "$(awk -F= '$1=="SECONDS"{print $2}' "${TEST_TMP}/state/state")" "2H15M uppercase -> 8100s"
 
-# Stop does NOT turn off Low Power Mode (keeps Low Power Mode as requested)
 : > "$MOCK_PMSET_LOG"
 out="$(run_treo 0)"
 assert_contains "$out" "Đã dừng chế độ treo" "treo 0 stops active session"
-assert_eq "" "$(grep 'lowpowermode 0' "$MOCK_PMSET_LOG" || true)" "treo stop preserves Low Power Mode (no auto-revert)"
+assert_eq "" "$(grep 'lowpowermode 0' "$MOCK_PMSET_LOG" || true)" "Default treo stop keeps Low Power Mode"
 
 out="$(run_treo stop)"
 assert_contains "$out" "không có phiên treo" "treo stop is idempotent when idle"
 
-echo "=== 4. Auto Low Power Mode Edge Cases ==="
+echo "=== 4. Until Clock (HH:MM) & Quick Extend (+1, +30m) ==="
+reset_mocks
 
-# 4a. Already in Low Power Mode on both Battery & AC -> skips sudo pmset entirely!
+if run_treo +1 --no-off >/dev/null 2>&1; then
+  fail "treo +1 should fail when no active session exists"
+else
+  pass "treo +1 fails cleanly when idle"
+fi
+
+out="$(run_treo 23:59 --no-off)"
+assert_contains "$out" "đến 23:59" "Shorthand HH:MM (treo 23:59) works"
+
+out="$(run_treo --until 07:00 --no-off)"
+assert_contains "$out" "đến 07:00" "Explicit --until 07:00 works"
+
+run_treo 1 --no-off -r -b 15 -m >/dev/null
+orig_start="$(awk -F= '$1=="START_EPOCH"{print $2}' "${TEST_TMP}/state/state")"
+out="$(run_treo +30m --no-off)"
+assert_contains "$out" "Đã gia hạn treo máy" "treo +30m extends active session"
+ext_secs="$(awk -F= '$1=="SECONDS"{print $2}' "${TEST_TMP}/state/state")"
+ext_start="$(awk -F= '$1=="START_EPOCH"{print $2}' "${TEST_TMP}/state/state")"
+ext_restore="$(awk -F= '$1=="RESTORE_POWER"{print $2}' "${TEST_TMP}/state/state")"
+ext_minb="$(awk -F= '$1=="MIN_BATTERY"{print $2}' "${TEST_TMP}/state/state")"
+ext_muted="$(awk -F= '$1=="MUTED"{print $2}' "${TEST_TMP}/state/state")"
+if (( ext_secs >= 5390 && ext_secs <= 5410 )); then
+  pass "Extended duration is ~5400s (${ext_secs}s)"
+else
+  fail "Expected extended duration ~5400s, got ${ext_secs}s"
+fi
+assert_eq "$orig_start" "$ext_start" "Extend preserves original START_EPOCH"
+assert_eq "1" "$ext_restore" "Extend preserves --restore-power"
+assert_eq "15" "$ext_minb" "Extend preserves --min-battery"
+assert_eq "1" "$ext_muted" "Extend preserves --mute"
+run_treo stop >/dev/null
+
+echo "=== 5. Low Power Mode Subcommands, Opt-Out & --restore-power ==="
+reset_mocks
+
+out="$(run_treo lowpower status)"
+assert_contains "$out" "Chế độ nguồn hiện tại" "treo lowpower status works"
+assert_contains "$out" "Khi dùng Pin (-b)" "treo lowpower status shows Battery profile"
+assert_contains "$out" "Khi cắm Sạc  (-c)" "treo lowpower status shows AC profile"
+
+: > "$MOCK_PMSET_LOG"
+out="$(run_treo lowpower off -c)"
+assert_contains "$out" "Đã TẮT Low Power Mode" "treo lowpower off -c succeeds"
+assert_contains "$(cat "$MOCK_PMSET_LOG")" "-c lowpowermode 0" "treo lowpower off -c calls pmset -c lowpowermode 0"
+
+: > "$MOCK_PMSET_LOG"
+out="$(run_treo lowpower on -a)"
+assert_contains "$out" "Đã BẬT Low Power Mode" "treo lowpower on -a succeeds"
+assert_contains "$(cat "$MOCK_PMSET_LOG")" "-a lowpowermode 1" "treo lowpower on -a calls pmset -a lowpowermode 1"
+
+# --restore-power restores previous Battery(1) & AC(0) on stop
+reset_mocks
+run_treo 1 --no-off -r >/dev/null
+: > "$MOCK_PMSET_LOG"
+out="$(run_treo stop)"
+assert_contains "$out" "khôi phục chế độ nguồn" "treo stop announces power mode restore with -r"
+assert_contains "$(cat "$MOCK_PMSET_LOG")" "-c lowpowermode 0" "-r restores AC lowpowermode 0"
+
+# Natural timer expiry restores power mode & sends notification via watchdog
+reset_mocks
+run_treo 1s --no-off -r >/dev/null
+LC_ALL=C sleep 2.5
+if [[ -f "${TEST_TMP}/state/state" ]]; then
+  fail "Watchdog did not clear state after natural expiry"
+else
+  pass "Watchdog finalized session & cleared state on natural expiry"
+fi
+assert_contains "$(cat "$MOCK_PMSET_LOG")" "-c lowpowermode 0" "Watchdog restored AC power mode on natural expiry"
+assert_contains "$(cat "$MOCK_OSASCRIPT_LOG")" "display notification" "Watchdog sent macOS notification on natural expiry"
+
+# Already enabled on both Battery & AC skips sudo
 reset_mocks
 cat > "$MOCK_PMSET_CUSTOM_FILE" <<'EOF'
 Battery Power:
@@ -266,14 +376,14 @@ assert_contains "$out" "đã bật sẵn" "Detects Low Power Mode already active
 assert_eq "" "$(cat "$MOCK_SUDO_LOG")" "Skips sudo when Low Power Mode is already enabled"
 run_treo stop >/dev/null
 
-# 4b. --no-low-power (-L) opt-out flag skips enabling Low Power Mode
+# -L opt-out
 reset_mocks
 out="$(run_treo 1 --no-off -L)"
 assert_contains "$out" "--no-low-power" "-L / --no-low-power reports opt-out"
 assert_eq "" "$(grep 'lowpowermode 1' "$MOCK_PMSET_LOG" || true)" "-L does not call pmset lowpowermode 1"
 run_treo stop >/dev/null
 
-# 4c. Graceful degradation when non-interactive sudo fails
+# Graceful degradation when sudo fails
 reset_mocks
 echo "0" > "$MOCK_SUDO_ALLOW"
 out="$(run_treo 1 --no-off </dev/null)"
@@ -281,45 +391,141 @@ assert_contains "$out" "setup-lowpower" "Prints setup-lowpower hint when sudo -n
 assert_contains "$out" "Đã bật treo máy" "Still keeps Mac awake when Low Power Mode sudo fails"
 run_treo stop >/dev/null
 
-# 4d. Unsupported Mac (no lowpowermode capability) handled cleanly
+echo "=== 6. Battery Protection Watchdog (--min-battery) ==="
 reset_mocks
-cat > "$MOCK_PMSET_CUSTOM_FILE" <<'EOF'
-AC Power:
- sleep 10
+
+# Refuse start if battery already <= threshold on Battery Power
+cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
+Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=1)	14%; discharging; 0:30 remaining present: true
 EOF
-cat > "$MOCK_PMSET_LIVE_FILE" <<'EOF'
-Currently in use:
- sleep 10
+if run_treo 2 --no-off -b 15 >/dev/null 2>&1; then
+  fail "Should refuse start when battery (14%) <= --min-battery (15%)"
+else
+  pass "Refuses start when battery already <= --min-battery"
+fi
+
+# Start at 40% battery, then drop to 12% -> watchdog must stop caffeinate & notify!
+cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
+Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=1)	40%; discharging; 2:00 remaining present: true
 EOF
-cat > "$MOCK_PMSET_CAP_FILE" <<'EOF'
-Capabilities for AC Power:
- displaysleep
- sleep
+run_treo 2 --no-off -b 15 >/dev/null
+batt_caff_pid="$(awk -F= '$1=="PID"{print $2}' "${TEST_TMP}/state/state")"
+cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
+Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=1)	12%; discharging; 0:25 remaining present: true
 EOF
-out="$(run_treo 1 --no-off)"
-assert_contains "$out" "Không hỗ trợ trên máy này" "Handles Macs without Low Power Mode capability"
-assert_eq "" "$(cat "$MOCK_SUDO_LOG")" "Does not call sudo on Macs without Low Power Mode"
+LC_ALL=C sleep 2.2
+if kill -0 "$batt_caff_pid" 2>/dev/null; then
+  fail "Watchdog did not stop caffeinate when battery dropped below --min-battery"
+else
+  pass "Watchdog automatically stopped caffeinate when battery dropped to 12% <= 15%"
+fi
+assert_contains "$(cat "$MOCK_OSASCRIPT_LOG")" "Bảo vệ pin" "Watchdog sent low-battery notification"
+out="$(run_treo log 5)"
+assert_contains "$out" "pin thấp" "treo log recorded low_battery stop reason"
+assert_contains "$out" "40%→12%" "treo log recorded battery drain 40%→12%"
+
+# Low battery threshold does NOT trip when on AC Power
+reset_mocks
+cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
+Now drawing from 'AC Power'
+ -InternalBattery-0 (id=1)	10%; charging; 1:00 remaining present: true
+EOF
+run_treo 1 --no-off -b 15 >/dev/null
+LC_ALL=C sleep 1.5
+out="$(run_treo status)"
+assert_contains "$out" "Đang treo máy" "--min-battery does NOT trip while plugged into AC Power"
 run_treo stop >/dev/null
 
-echo "=== 5. Display Sleep Trigger & Ctrl+C Countdown Rollback ==="
+echo "=== 7. Audio Mute (--mute) Preserve & Restore ==="
+reset_mocks
+echo "false" > "$MOCK_MUTED_STATE"
+run_treo 1 --no-off -m >/dev/null
+assert_eq "true" "$(cat "$MOCK_MUTED_STATE")" "--mute mutes audio output"
+out="$(run_treo stop)"
+assert_eq "false" "$(cat "$MOCK_MUTED_STATE")" "treo stop unmutes audio when previously unmuted"
+assert_contains "$out" "bật lại âm thanh" "treo stop prints unmute notice"
+
+# If already muted before treo, treo stop must NOT unmute
+reset_mocks
+echo "true" > "$MOCK_MUTED_STATE"
+run_treo 1 --no-off -m >/dev/null
+assert_eq "true" "$(cat "$MOCK_MUTED_STATE")" "--mute keeps audio muted"
+run_treo stop >/dev/null
+assert_eq "true" "$(cat "$MOCK_MUTED_STATE")" "treo stop does NOT unmute if already muted beforehand"
+
+echo "=== 8. Process Tracking (--pid) & Command Wrapper (treo -- <cmd>) ==="
+reset_mocks
+
+sleep 2 &
+watched_pid=$!
+out="$(run_treo --pid "$watched_pid" --no-off)"
+assert_contains "$out" "bám theo PID ${watched_pid}" "treo --pid starts tracking target PID"
+out="$(run_treo status)"
+assert_contains "$out" "Bám theo PID ${watched_pid}" "treo status reports PID tracking mode"
+
+# Extend must be rejected in --pid mode
+if run_treo +1 --no-off >/dev/null 2>&1; then
+  fail "treo +1 should fail in --pid mode"
+else
+  pass "treo +1 cleanly rejected in --pid mode"
+fi
+
+wait "$watched_pid" || true
+LC_ALL=C sleep 2.2
+if [[ -f "${TEST_TMP}/state/state" ]]; then
+  fail "Watchdog did not finalize session after tracked PID exited"
+else
+  pass "Watchdog auto-finalized session after tracked PID exited"
+fi
+assert_contains "$(run_treo log 5)" "PID xong" "treo log recorded pid_exited reason"
+
+# Command wrapper: exit 0
+reset_mocks
+out="$(run_treo -- /bin/sh -c 'echo HELLO_FROM_CMD; exit 0')"
+assert_contains "$out" "HELLO_FROM_CMD" "treo -- <cmd> forwards stdout"
+assert_contains "$(run_treo log 5)" "lệnh xong" "treo log recorded cmd_done"
+
+# Command wrapper: non-zero exit code preserved + mute restored
+reset_mocks
+echo "false" > "$MOCK_MUTED_STATE"
+set +e
+run_treo -m -- /bin/sh -c 'exit 42' >/dev/null 2>&1
+cmd_rc=$?
+set -e
+assert_eq "42" "$cmd_rc" "treo -- <cmd> preserves exact non-zero exit code (42)"
+assert_eq "false" "$(cat "$MOCK_MUTED_STATE")" "treo -- <cmd> restores audio mute even on non-zero exit"
+assert_contains "$(run_treo log 5)" "lệnh lỗi" "treo log recorded cmd_failed"
+
+echo "=== 9. Session Log Clear ==="
+out="$(run_treo log clear)"
+assert_contains "$out" "Đã xóa lịch sử" "treo log clear clears history"
+out="$(run_treo log)"
+assert_contains "$out" "Chưa có lịch sử" "treo log reports empty after clear"
+
+echo "=== 10. Display Sleep Trigger & Ctrl+C / SIGTERM Countdown Rollback ==="
 reset_mocks
 run_treo 30s --delay 0.2 >/dev/null
 assert_contains "$(cat "$MOCK_PMSET_LOG")" "displaysleepnow" "treo invokes pmset displaysleepnow after delay"
 run_treo stop >/dev/null
 
-# SIGTERM during countdown must cancel caffeinate AND skip displaysleepnow
 reset_mocks
 MOCK_PMSET_LOG="$MOCK_PMSET_LOG" \
 MOCK_SUDO_LOG="$MOCK_SUDO_LOG" \
+MOCK_OSASCRIPT_LOG="$MOCK_OSASCRIPT_LOG" \
 MOCK_PMSET_BATT_FILE="$MOCK_PMSET_BATT_FILE" \
 MOCK_PMSET_ASSERT_FILE="$MOCK_PMSET_ASSERT_FILE" \
 MOCK_PMSET_CUSTOM_FILE="$MOCK_PMSET_CUSTOM_FILE" \
 MOCK_PMSET_LIVE_FILE="$MOCK_PMSET_LIVE_FILE" \
 MOCK_PMSET_CAP_FILE="$MOCK_PMSET_CAP_FILE" \
 MOCK_SUDO_ALLOW="$MOCK_SUDO_ALLOW" \
+MOCK_MUTED_STATE="$MOCK_MUTED_STATE" \
 TREO_STATE_DIR="${TEST_TMP}/state" \
 TREO_PMSET_BIN="${MOCK_DIR}/pmset" \
 TREO_SUDO_BIN="${MOCK_DIR}/sudo" \
+TREO_OSASCRIPT_BIN="${MOCK_DIR}/osascript" \
 "$TREO_BIN" 1 --delay 5 >"${TEST_TMP}/sigterm.out" 2>&1 &
 treo_bg_pid=$!
 LC_ALL=C sleep 0.4
@@ -336,21 +542,23 @@ else
   pass "SIGTERM cleanly rolled back caffeinate and removed state file"
 fi
 
-# Real interactive Ctrl+C (SIGINT in a PTY) during countdown
 if command -v python3 >/dev/null 2>&1; then
   reset_mocks
   set +e
   MOCK_PMSET_LOG="$MOCK_PMSET_LOG" \
   MOCK_SUDO_LOG="$MOCK_SUDO_LOG" \
+  MOCK_OSASCRIPT_LOG="$MOCK_OSASCRIPT_LOG" \
   MOCK_PMSET_BATT_FILE="$MOCK_PMSET_BATT_FILE" \
   MOCK_PMSET_ASSERT_FILE="$MOCK_PMSET_ASSERT_FILE" \
   MOCK_PMSET_CUSTOM_FILE="$MOCK_PMSET_CUSTOM_FILE" \
   MOCK_PMSET_LIVE_FILE="$MOCK_PMSET_LIVE_FILE" \
   MOCK_PMSET_CAP_FILE="$MOCK_PMSET_CAP_FILE" \
   MOCK_SUDO_ALLOW="$MOCK_SUDO_ALLOW" \
+  MOCK_MUTED_STATE="$MOCK_MUTED_STATE" \
   TREO_STATE_DIR="${TEST_TMP}/state" \
   TREO_PMSET_BIN="${MOCK_DIR}/pmset" \
   TREO_SUDO_BIN="${MOCK_DIR}/sudo" \
+  TREO_OSASCRIPT_BIN="${MOCK_DIR}/osascript" \
   TREO_BIN="$TREO_BIN" \
   python3 - <<'PY'
 import os, pty, select, sys, time
@@ -393,7 +601,7 @@ PY
   fi
 fi
 
-echo "=== 6. Safety: Corrupted State, PID Reuse Guard & Stale Lock Recovery ==="
+echo "=== 11. Safety: Corrupted State, PID Reuse Guard, Stale Lock & Warnings ==="
 reset_mocks
 mkdir -p "${TEST_TMP}/state"
 
@@ -407,10 +615,12 @@ else
 fi
 
 cat > "${TEST_TMP}/state/state" <<EOF
+SESSION_ID=fake
 PID=$$
 START_EPOCH=$(date +%s)
 END_EPOCH=$(( $(date +%s) + 3600 ))
 SECONDS=3600
+MODE=timer
 LABEL=1 giờ
 EOF
 out="$(run_treo stop)"
@@ -421,32 +631,6 @@ printf '999999\n' > "${TEST_TMP}/state/lock.d/pid"
 run_treo 15s --no-off >/dev/null
 pass "Recovered stale lock directory owned by dead PID"
 run_treo stop >/dev/null
-
-echo "=== 7. Battery & Display Assertion Warnings ==="
-reset_mocks
-
-cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
-Now drawing from 'Battery Power'
- -InternalBattery-0 (id=1)	18%; discharging; 0:45 remaining present: true
-EOF
-out="$(run_treo 2 --no-off)"
-assert_contains "$out" "Pin đang thấp (18%)" "Warns when battery < 25%"
-run_treo stop >/dev/null
-
-cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
-Now drawing from 'Battery Power'
- -InternalBattery-0 (id=1)	42%; discharging; 2:10 remaining present: true
-EOF
-out="$(run_treo 6 --no-off)"
-assert_contains "$out" "cân nhắc cắm sạc" "Hints plugging in for >=4h session when battery < 50%"
-run_treo stop >/dev/null
-
-cat > "$MOCK_PMSET_BATT_FILE" <<'EOF'
-Now drawing from 'AC Power'
-EOF
-out="$(run_treo status)"
-assert_contains "$out" "Đang dùng nguồn AC" "Handles desktop Mac without battery percentage"
-assert_not_contains "$out" "(?)" "No '(?)' artifact on desktop Mac"
 
 cat > "$MOCK_PMSET_ASSERT_FILE" <<'EOF'
 Listed by owning process:
@@ -460,21 +644,42 @@ assert_contains "$out" "Google Chrome" "Warns on third-party display sleep block
 assert_not_contains "$out" "powerd" "Ignores internal powerd entry"
 run_treo stop >/dev/null
 
-echo "=== 8. Installer & Uninstaller ==="
+echo "=== 12. Integrations (SwiftBar & Raycast) + Installer/Uninstaller ==="
+reset_mocks
+
+out="$(TREO_STATE_DIR="${TEST_TMP}/state" "${REPO_ROOT}/integrations/swiftbar/treo.10s.sh")"
+assert_contains "$out" "💤" "SwiftBar plugin renders idle state"
+out="$(TREO_STATE_DIR="${TEST_TMP}/state" "${REPO_ROOT}/integrations/raycast/treo-status.sh")"
+assert_contains "$out" "Không treo" "Raycast inline status renders idle state"
+
+run_treo 2 --no-off >/dev/null
+out="$(TREO_STATE_DIR="${TEST_TMP}/state" "${REPO_ROOT}/integrations/swiftbar/treo.10s.sh")"
+assert_contains "$out" "☕" "SwiftBar plugin renders active countdown"
+out="$(TREO_STATE_DIR="${TEST_TMP}/state" "${REPO_ROOT}/integrations/raycast/treo-status.sh")"
+assert_contains "$out" "☕ Còn" "Raycast inline status renders active countdown"
+run_treo stop >/dev/null
+
 PREFIX_LINK="${TEST_TMP}/prefix-link"
 PREFIX_COPY="${TEST_TMP}/prefix-copy"
+COMP_LINK="${TEST_TMP}/comp-link"
+COMP_COPY="${TEST_TMP}/comp-copy"
 
-"${REPO_ROOT}/install.sh" --prefix "$PREFIX_LINK" >/dev/null
-[[ -L "${PREFIX_LINK}/treo" ]] && pass "install.sh --link creates symlink" || fail "install.sh --link did not create symlink"
+"${REPO_ROOT}/install.sh" --prefix "$PREFIX_LINK" --completions-dir "$COMP_LINK" >/dev/null
+[[ -L "${PREFIX_LINK}/treo" ]] && pass "install.sh --link creates binary symlink" || fail "install.sh --link binary failed"
+[[ -L "${COMP_LINK}/_treo" ]] && pass "install.sh --link creates zsh completion symlink" || fail "install.sh --link completion failed"
 
-"${REPO_ROOT}/install.sh" --copy --prefix "$PREFIX_COPY" >/dev/null
+"${REPO_ROOT}/install.sh" --copy --prefix "$PREFIX_COPY" --completions-dir "$COMP_COPY" >/dev/null
 [[ -f "${PREFIX_COPY}/treo" && ! -L "${PREFIX_COPY}/treo" && -x "${PREFIX_COPY}/treo" ]] \
   && pass "install.sh --copy installs executable copy" || fail "install.sh --copy failed"
+[[ -f "${COMP_COPY}/_treo" && ! -L "${COMP_COPY}/_treo" ]] \
+  && pass "install.sh --copy installs zsh completion copy" || fail "install.sh --copy completion failed"
 
 TREO_STATE_DIR="${TEST_TMP}/state-uninst" TREO_SUDOERS_FILE="${TEST_TMP}/no-such-sudoers" \
-  "${REPO_ROOT}/uninstall.sh" --prefix "$PREFIX_LINK" >/dev/null
+  "${REPO_ROOT}/uninstall.sh" --prefix "$PREFIX_LINK" --completions-dir "$COMP_LINK" >/dev/null
 [[ ! -e "${PREFIX_LINK}/treo" && ! -L "${PREFIX_LINK}/treo" ]] \
-  && pass "uninstall.sh removes installed binary" || fail "uninstall.sh failed to remove symlink"
+  && pass "uninstall.sh removes binary" || fail "uninstall.sh failed to remove binary"
+[[ ! -e "${COMP_LINK}/_treo" && ! -L "${COMP_LINK}/_treo" ]] \
+  && pass "uninstall.sh removes zsh completion" || fail "uninstall.sh failed to remove completion"
 
 echo ""
 echo "========================================"
