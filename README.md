@@ -1,12 +1,12 @@
 # treo
 
-Lệnh CLI nhẹ cho **macOS** giúp giữ MacBook thức (CPU + Wi-Fi + các tiến trình AI agent, build, download) theo đúng số giờ bạn chọn, **trong khi vẫn tắt hoàn toàn màn hình và đèn bàn phím để tiết kiệm pin**.
+Lệnh CLI nhẹ cho **macOS** giúp giữ MacBook thức (CPU + Wi-Fi + các tiến trình AI agent, build, download) theo đúng số giờ bạn chọn, **tự động chuyển sang Low Power Mode và tắt hoàn toàn màn hình + đèn bàn phím để tiết kiệm pin tối đa**.
 
 ## Tại sao cần `treo`?
 
 - Khi macOS rơi vào trạng thái **Sleep**, mọi tiến trình người dùng (AI agent, terminal, MCP server, kết nối API) đều bị đóng băng và ngắt mạng.
 - Nhiều ứng dụng Electron dùng `NoDisplaySleepAssertion` (*Keep computer awake*), khiến màn hình sáng liên tục gây tốn pin; ngược lại khi bạn chủ động tắt/khóa màn hình, macOS có thể vẫn đưa máy vào Idle Sleep sau `pmset sleep` (mặc định thường chỉ 1 phút).
-- `treo` dùng trực tiếp **`caffeinate -i`** (`PreventUserIdleSystemSleep`) chạy nền độc lập với Terminal, sau đó gọi `pmset displaysleepnow` để tắt màn hình và đèn bàn phím ngay lập tức — giữ máy chạy ổn định mà vẫn tiết kiệm pin tối đa.
+- `treo` tự bật **Low Power Mode** (`pmset -a lowpowermode 1`), chạy nền **`caffeinate -i`** (`PreventUserIdleSystemSleep`) độc lập với Terminal, rồi gọi `pmset displaysleepnow` để tắt màn hình & đèn bàn phím ngay lập tức.
 
 ## Cài đặt
 
@@ -22,19 +22,26 @@ Mặc định `./install.sh` tạo symlink tại `~/.local/bin/treo` (chỉ cầ
 ./install.sh --copy
 ```
 
-Gỡ cài đặt:
+**(Khuyến nghị — chạy 1 lần)** Cài rule `sudoers` giới hạn chặt chỉ cho lệnh `pmset lowpowermode` để bật Low Power Mode tự động mà không cần chạm Touch ID mỗi lần gõ `treo`:
 
 ```bash
+treo setup-lowpower
+```
+
+Gỡ rule sudoers / gỡ cài đặt:
+
+```bash
+treo remove-lowpower
 ./uninstall.sh
 ```
 
 ## Cách dùng
 
 ```bash
-# Giữ máy thức 3 tiếng rồi tự tắt màn hình sau 1.5 giây
+# Bật Low Power Mode + giữ máy thức 3 tiếng rồi tự tắt màn hình sau 1.5 giây
 treo 3
 
-# Giữ máy thức 6 tiếng rồi tự tắt màn hình
+# Bật Low Power Mode + giữ máy thức 6 tiếng rồi tự tắt màn hình
 treo 6
 
 # Hỗ trợ số thập phân (cả dấu chấm và dấu phẩy) & đơn vị h/m/s
@@ -43,24 +50,29 @@ treo 1,5
 treo 45m
 treo 1h30m
 
-# Chỉ bật giữ thức, KHÔNG tự tắt màn hình ngay (tự ấn Touch ID để khóa khi cần)
+# Chỉ bật Low Power + giữ thức, KHÔNG tự tắt màn hình ngay
 treo 6 -n
 treo 6 --no-off
+
+# Treo máy nhưng giữ nguyên chế độ hiệu năng hiện tại (không bật Low Power Mode)
+treo 2 -L
+treo 2 --no-low-power
 
 # Tùy chỉnh độ trễ tắt màn hình (giây)
 treo 3 --delay 3
 
-# Kiểm tra trạng thái, thời gian còn lại & mức pin
+# Kiểm tra trạng thái, thời gian còn lại, pin & chế độ nguồn
 treo
 treo status
 
-# Hủy treo sớm, trả máy về chế độ tự ngủ bình thường
+# Hủy treo sớm (vẫn giữ nguyên Low Power Mode hiện tại)
 treo stop
 treo 0
 ```
 
 ## Các cơ chế an toàn & chống bug
 
+- **Tự bật Low Power Mode an toàn theo nguyên tắc tối thiểu quyền:** `treo setup-lowpower` kiểm tra cú pháp bằng `visudo -cf` trước khi cài `/etc/sudoers.d/treo-lowpower` (quyền `0440`, chỉ mở đúng 6 lệnh `pmset -[a|b|c] lowpowermode [0|1]`). Nếu chưa cài rule, tự fallback sang `sudo` (Touch ID) hoặc cảnh báo nhẹ mà không làm gián đoạn `caffeinate`.
 - **Tương thích Bash 3.2 mặc định trên macOS & locale tiếng Việt:** không phụ thuộc Homebrew/GNU coreutils; ép `LC_ALL=C` khi tính toán số thập phân và `sleep` để không lỗi khi máy đặt `LC_NUMERIC=vi_VN.UTF-8`.
 - **Chạy nền không treo pipe/subshell:** tách hoàn toàn stdin/stdout/stderr (`0</dev/null 1>/dev/null 2>&1`) và `disown`, đóng cửa sổ Terminal vẫn giữ thức và gọi trong `$(...)` không bị treo chờ EOF.
 - **Khóa đồng thời & ghi trạng thái nguyên tử:** dùng lock directory có tự hồi phục stale lock và ghi file state qua `mktemp` + `mv`.
