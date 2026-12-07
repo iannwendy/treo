@@ -665,21 +665,33 @@ COMP_LINK="${TEST_TMP}/comp-link"
 COMP_COPY="${TEST_TMP}/comp-copy"
 
 "${REPO_ROOT}/install.sh" --prefix "$PREFIX_LINK" --completions-dir "$COMP_LINK" >/dev/null
-[[ -L "${PREFIX_LINK}/treo" ]] && pass "install.sh --link creates binary symlink" || fail "install.sh --link binary failed"
-[[ -L "${COMP_LINK}/_treo" ]] && pass "install.sh --link creates zsh completion symlink" || fail "install.sh --link completion failed"
+if [[ -L "${PREFIX_LINK}/treo" ]]; then pass "install.sh --link creates binary symlink"; else fail "install.sh --link binary failed"; fi
+if [[ -L "${COMP_LINK}/_treo" ]]; then pass "install.sh --link creates zsh completion symlink"; else fail "install.sh --link completion failed"; fi
 
 "${REPO_ROOT}/install.sh" --copy --prefix "$PREFIX_COPY" --completions-dir "$COMP_COPY" >/dev/null
-[[ -f "${PREFIX_COPY}/treo" && ! -L "${PREFIX_COPY}/treo" && -x "${PREFIX_COPY}/treo" ]] \
-  && pass "install.sh --copy installs executable copy" || fail "install.sh --copy failed"
-[[ -f "${COMP_COPY}/_treo" && ! -L "${COMP_COPY}/_treo" ]] \
-  && pass "install.sh --copy installs zsh completion copy" || fail "install.sh --copy completion failed"
+if [[ -f "${PREFIX_COPY}/treo" && ! -L "${PREFIX_COPY}/treo" && -x "${PREFIX_COPY}/treo" ]]; then
+  pass "install.sh --copy installs executable copy"
+else
+  fail "install.sh --copy failed"
+fi
+if [[ -f "${COMP_COPY}/_treo" && ! -L "${COMP_COPY}/_treo" ]]; then
+  pass "install.sh --copy installs zsh completion copy"
+else
+  fail "install.sh --copy completion failed"
+fi
 
 TREO_STATE_DIR="${TEST_TMP}/state-uninst" TREO_SUDOERS_FILE="${TEST_TMP}/no-such-sudoers" \
   "${REPO_ROOT}/uninstall.sh" --prefix "$PREFIX_LINK" --completions-dir "$COMP_LINK" >/dev/null
-[[ ! -e "${PREFIX_LINK}/treo" && ! -L "${PREFIX_LINK}/treo" ]] \
-  && pass "uninstall.sh removes binary" || fail "uninstall.sh failed to remove binary"
-[[ ! -e "${COMP_LINK}/_treo" && ! -L "${COMP_LINK}/_treo" ]] \
-  && pass "uninstall.sh removes zsh completion" || fail "uninstall.sh failed to remove completion"
+if [[ ! -e "${PREFIX_LINK}/treo" && ! -L "${PREFIX_LINK}/treo" ]]; then
+  pass "uninstall.sh removes binary"
+else
+  fail "uninstall.sh failed to remove binary"
+fi
+if [[ ! -e "${COMP_LINK}/_treo" && ! -L "${COMP_LINK}/_treo" ]]; then
+  pass "uninstall.sh removes zsh completion"
+else
+  fail "uninstall.sh failed to remove completion"
+fi
 
 echo ""
 echo "========================================"

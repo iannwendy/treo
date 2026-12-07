@@ -849,10 +849,11 @@ finalize_session_locked() {
 
   if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
     kill "$STATE_PID" 2>/dev/null || true
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
+    local wait_try=0
+    while (( wait_try < 10 )); do
       is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID" || break
       LC_ALL=C sleep 0.05
+      wait_try=$(( wait_try + 1 ))
     done
     if is_treo_pid_alive "$STATE_PID" "$STATE_SECONDS" "$STATE_MODE" "$STATE_TARGET_PID"; then
       kill -9 "$STATE_PID" 2>/dev/null || true
@@ -936,6 +937,7 @@ run_watchdog() {
   local target_session="${1:-}"
   [[ -n "$target_session" ]] || exit 0
 
+  # shellcheck disable=SC2329
   watchdog_terminate() {
     if [[ -n "$WATCH_SLEEP_PID" ]]; then
       kill "$WATCH_SLEEP_PID" 2>/dev/null || true
@@ -1876,7 +1878,6 @@ main() {
 
   if [[ "$has_cmd" == "1" ]]; then
     run_wrapped_command "$explicit_off" "$delay" "$no_low_power" "$restore_power" "$min_battery" "$want_mute" "$notify_flag" "$@"
-    exit $?
   fi
 
   case "$action" in
