@@ -528,7 +528,14 @@ TREO_SUDO_BIN="${MOCK_DIR}/sudo" \
 TREO_OSASCRIPT_BIN="${MOCK_DIR}/osascript" \
 "$TREO_BIN" 1 --delay 5 >"${TEST_TMP}/sigterm.out" 2>&1 &
 treo_bg_pid=$!
-LC_ALL=C sleep 0.4
+wait_ready=0
+while (( wait_ready < 40 )); do
+  if grep -q "Ctrl+C" "${TEST_TMP}/sigterm.out" 2>/dev/null; then
+    break
+  fi
+  LC_ALL=C sleep 0.1
+  wait_ready=$(( wait_ready + 1 ))
+done
 kill -TERM "$treo_bg_pid" 2>/dev/null || true
 set +e
 wait "$treo_bg_pid"
